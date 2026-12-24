@@ -1,4 +1,5 @@
 #include "ui.h"
+#include "i18n.h"
 #include <imgui.h>
 #include <raylib.h>
 #include <rlImGui.h>
@@ -58,13 +59,13 @@ namespace ui
         {
             std::string cmd;
 #if defined(__APPLE__)
-            cmd = "osascript -e 'POSIX path of (choose file with prompt \"Escolha a ISO do Silent Hill Origins\")' 2>/dev/null";
+            cmd = std::string("osascript -e 'POSIX path of (choose file with prompt \"") + tr("Escolha a ISO do Silent Hill Origins") + "\")' 2>/dev/null";
 #elif defined(_WIN32)
-            cmd = "powershell -NoProfile -Command \"Add-Type -AssemblyName System.Windows.Forms;"
-                  "$d=New-Object System.Windows.Forms.OpenFileDialog;$d.Filter='ISO|*.iso;*.bin;*.img|Todos|*.*';"
+            cmd = std::string("powershell -NoProfile -Command \"Add-Type -AssemblyName System.Windows.Forms;"
+                  "$d=New-Object System.Windows.Forms.OpenFileDialog;$d.Filter='ISO|*.iso;*.bin;*.img|") + tr("Todos") + "|*.*';"
                   "if($d.ShowDialog() -eq 'OK'){$d.FileName}\"";
 #else
-            cmd = "zenity --file-selection --title='Escolha a ISO do Silent Hill Origins' 2>/dev/null || kdialog --getopenfilename 2>/dev/null";
+            cmd = std::string("zenity --file-selection --title='") + tr("Escolha a ISO do Silent Hill Origins") + "' 2>/dev/null || kdialog --getopenfilename 2>/dev/null";
 #endif
 #if defined(_WIN32)
             FILE *p = _popen(cmd.c_str(), "r");
@@ -84,8 +85,6 @@ namespace ui
             return out;
         }
 
-        void header(const char *, const char *) {}
-
         bool beginCard(const char *id, const char *title)
         {
             ImGui::PushStyleColor(ImGuiCol_ChildBg, C(kPanel));
@@ -99,7 +98,7 @@ namespace ui
             if (title && *title)
             {
                 ImGui::PushStyleColor(ImGuiCol_Text, C(kAccent));
-                ImGui::TextUnformatted(title);
+                ImGui::TextUnformatted(tr(title));
                 ImGui::PopStyleColor();
                 ImGui::Dummy({0, 4});
             }
@@ -111,12 +110,12 @@ namespace ui
         void rowLabel(const char *label, const char *hint = nullptr)
         {
             ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted(label);
+            ImGui::TextUnformatted(tr(label));
             if (hint)
             {
                 ImGui::SameLine();
                 ImGui::PushStyleColor(ImGuiCol_Text, C(kDim));
-                ImGui::Text("  %s", hint);
+                ImGui::Text("  %s", tr(hint));
                 ImGui::PopStyleColor();
             }
         }
@@ -176,8 +175,8 @@ namespace ui
                 const ImVec2 a{p.x + segW * i + 2, p.y + 2}, b{p.x + segW * (i + 1) - 2, p.y + h - 2};
                 if (hv > 0.01f)
                     dl->AddRectFilled(a, b, F(mix(kRaised, kLine, hv)), 6);
-                const ImVec2 ts = ImGui::CalcTextSize(items[i]);
-                dl->AddText({a.x + (b.x - a.x - ts.x) / 2, a.y + (b.y - a.y - ts.y) / 2}, F(kText), items[i]);
+                const ImVec2 ts = ImGui::CalcTextSize(tr(items[i]));
+                dl->AddText({a.x + (b.x - a.x - ts.x) / 2, a.y + (b.y - a.y - ts.y) / 2}, F(kText), tr(items[i]));
             }
             ImGui::PopID();
             ImGui::SetCursorScreenPos({p.x, p.y + h});
@@ -187,10 +186,18 @@ namespace ui
 
         void separator() { ImGui::Separator(); }
 
+        // The launcher's own language; the game's is on the advanced page. Each name is written in its language.
+        void languageSelector(App &app, float w)
+        {
+            static const char *names[] = {"Português", "English"};
+            int sel = language() == Language::English ? 1 : 0;
+            if (segmented("uilang", names, 2, &sel, w))
+                app.setUiLanguage(sel ? Language::English : Language::Portuguese);
+        }
+
         // ------------------------------------------------------------------ pages
         void pagePlay(App &app, State &st)
         {
-            header("Jogar", "Aponte para a imagem do disco e inicie.");
             if (!st.isoInit)
             {
                 std::snprintf(st.isoBuf, sizeof st.isoBuf, "%s", app.s.iso.c_str());
@@ -198,10 +205,10 @@ namespace ui
             }
             beginCard("iso", "IMAGEM DO DISCO");
             ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 130);
-            if (ImGui::InputTextWithHint("##iso", "Caminho da ISO (ou arraste o arquivo para cá)", st.isoBuf, sizeof st.isoBuf))
+            if (ImGui::InputTextWithHint("##iso", tr("Caminho da ISO (ou arraste o arquivo para cá)"), st.isoBuf, sizeof st.isoBuf))
                 app.s.iso = st.isoBuf;
             ImGui::SameLine();
-            if (ImGui::Button("Procurar…", {118, 0}))
+            if (ImGui::Button(tr("Procurar…"), {118, 0}))
             {
                 const std::string p = pickFile();
                 if (!p.empty()) onFileDropped(app, st, p);
@@ -214,7 +221,7 @@ namespace ui
             dl->AddCircleFilled({p.x + 6, p.y + ImGui::GetTextLineHeight() / 2}, 4, col);
             ImGui::SetCursorScreenPos({p.x + 18, p.y});
             ImGui::PushStyleColor(ImGuiCol_Text, C(col));
-            ImGui::TextUnformatted(info.note.c_str());
+            ImGui::TextUnformatted(tr(info.note.c_str()));
             ImGui::PopStyleColor();
             if (info.exists)
             {
@@ -245,12 +252,12 @@ namespace ui
             else
             {
                 const bool ready = app.discReady();
-                const std::string err = app.extractError();
+                const std::string err = trMessage(app.extractError());
                 rowLabel(ready ? "Pronto: a ISO não é mais necessária" : (err.empty() ? "Escolha a ISO: ela é extraída automaticamente" : err.c_str()));
                 if (ready && info.exists)
                 {
                     rightAlign(150);
-                    if (ImGui::Button("Extrair de novo", {150, 0}))
+                    if (ImGui::Button(tr("Extrair de novo"), {150, 0}))
                         app.startExtract();
                 }
             }
@@ -258,15 +265,16 @@ namespace ui
 
             beginCard("sys", "SISTEMA");
             rowLabel("Motor do jogo");
-            const char *rt = app.runnerExists() ? "encontrado" : "não compilado (ps2recomp/build.sh)";
+            const char *rt = tr(app.runnerExists() ? "encontrado" : "não compilado (ps2recomp/build.sh)");
             rightAlign(ImGui::CalcTextSize(rt).x);
             ImGui::PushStyleColor(ImGuiCol_Text, C(app.runnerExists() ? kOk : kWarn));
             ImGui::TextUnformatted(rt);
             ImGui::PopStyleColor();
             separator();
             rowLabel("Estado");
-            rightAlign(ImGui::CalcTextSize(app.status.empty() ? "Pronto" : app.status.c_str()).x);
-            ImGui::TextUnformatted(app.status.empty() ? "Pronto" : app.status.c_str());
+            const std::string status = app.status.empty() ? tr("Pronto") : trMessage(app.status);
+            rightAlign(ImGui::CalcTextSize(status.c_str()).x);
+            ImGui::TextUnformatted(status.c_str());
             separator();
             rowLabel("Pasta do projeto");
             rightAlign(ImGui::CalcTextSize(app.root.c_str()).x);
@@ -278,10 +286,10 @@ namespace ui
             beginCard("log", nullptr);
             ImGui::PushStyleColor(ImGuiCol_Text, C(kAccent));
             ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted("LOG DA ÚLTIMA EXECUÇÃO");
+            ImGui::TextUnformatted(tr("LOG DA ÚLTIMA EXECUÇÃO"));
             ImGui::PopStyleColor();
             rightAlign(86);
-            if (ImGui::Button("Atualizar", {86, 0}) || !st.logLoaded)
+            if (ImGui::Button(tr("Atualizar"), {86, 0}) || !st.logLoaded)
             {
                 std::ifstream f(app.logPath());
                 std::stringstream ss;
@@ -294,7 +302,7 @@ namespace ui
             ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8);
             ImGui::BeginChild("logtext", {0, 190}, ImGuiChildFlags_AlwaysUseWindowPadding);
             ImGui::PushStyleColor(ImGuiCol_Text, C(kDim));
-            ImGui::TextUnformatted(st.logText.empty() ? "(sem log ainda — inicie o jogo)" : st.logText.c_str());
+            ImGui::TextUnformatted(st.logText.empty() ? tr("(sem log ainda — inicie o jogo)") : st.logText.c_str());
             ImGui::PopStyleColor();
             ImGui::EndChild();
             ImGui::PopStyleVar();
@@ -305,16 +313,15 @@ namespace ui
         void pageVideo(App &app, State &)
         {
             Settings &s = app.s;
-            header("Vídeo", "Janela, proporção e taxa de atualização do jogo.");
 
             beginCard("win", "JANELA");
             rowLabel("Resolução da janela");
             rightAlign(220);
             ImGui::SetNextItemWidth(220);
-            if (ImGui::BeginCombo("##res", kResolutions[s.resolution].label))
+            if (ImGui::BeginCombo("##res", tr(kResolutions[s.resolution].label)))
             {
                 for (int i = 0; i < (int)kResolutions.size(); ++i)
-                    if (ImGui::Selectable(kResolutions[i].label, s.resolution == i)) s.resolution = i;
+                    if (ImGui::Selectable(tr(kResolutions[i].label), s.resolution == i)) s.resolution = i;
                 ImGui::EndCombo();
             }
             if (s.resolution == (int)kResolutions.size() - 1)
@@ -339,9 +346,9 @@ namespace ui
             rowLabel("Renderizador", "Metal no Mac, Vulkan no Windows");
             {
 #if defined(_WIN32)
-                const char *name = app.nativeRendererAvailable() ? "Nativo (Vulkan)" : "módulo não encontrado";
+                const char *name = tr(app.nativeRendererAvailable() ? "Nativo (Vulkan)" : "módulo não encontrado");
 #else
-                const char *name = app.nativeRendererAvailable() ? "Nativo (Metal)" : "módulo não encontrado";
+                const char *name = tr(app.nativeRendererAvailable() ? "Nativo (Metal)" : "módulo não encontrado");
 #endif
                 rightAlign(ImGui::CalcTextSize(name).x);
                 ImGui::PushStyleColor(ImGuiCol_Text, C(app.nativeRendererAvailable() ? kOk : kDim));
@@ -421,7 +428,7 @@ namespace ui
                 {"rs_up", "Analógico dir. ↑"}, {"rs_down", "Analógico dir. ↓"}, {"rs_left", "Analógico dir. ←"},
                 {"rs_right", "Analógico dir. →"}};
             const auto it = m.find(id);
-            return it == m.end() ? "" : it->second;
+            return it == m.end() ? "" : tr(it->second);
         }
 
         void pageGamepad(App &)
@@ -434,13 +441,13 @@ namespace ui
             dl->AddCircleFilled({p.x + 6, p.y + ImGui::GetTextLineHeight() / 2}, 4, col);
             ImGui::SetCursorScreenPos({p.x + 18, p.y});
             ImGui::PushStyleColor(ImGuiCol_Text, C(col));
-            ImGui::TextUnformatted(found ? GetGamepadName(0) : "Nenhum controle detectado. Conecte um por USB ou Bluetooth.");
+            ImGui::TextUnformatted(found ? GetGamepadName(0) : tr("Nenhum controle detectado. Conecte um por USB ou Bluetooth."));
             ImGui::PopStyleColor();
             endCard();
 
             beginCard("padmap", "MAPEAMENTO");
             ImGui::PushStyleColor(ImGuiCol_Text, C(kDim));
-            ImGui::TextUnformatted("O layout do controle segue o PS2 e ainda não é editável. Botões equivalentes no padrão Xbox:");
+            ImGui::TextUnformatted(tr("O layout do controle segue o PS2 e ainda não é editável. Botões equivalentes no padrão Xbox:"));
             ImGui::PopStyleColor();
             ImGui::Dummy({0, 4});
             for (size_t i = 0; i < kActions.size(); ++i)
@@ -454,7 +461,7 @@ namespace ui
                     rlImGuiImageSize(&icon->second, 30, 30);
                     ImGui::SameLine(0, 12);
                 }
-                ImGui::TextUnformatted(a.label);
+                ImGui::TextUnformatted(tr(a.label));
                 const char *b = padButton(a.id);
                 rightAlign(ImGui::CalcTextSize(b).x);
                 ImGui::PushStyleColor(ImGuiCol_Text, C(kDim));
@@ -478,7 +485,6 @@ namespace ui
                 pageGamepad(app);
                 return;
             }
-            header("Controles", "Clique em uma tecla e pressione a nova. Controles USB/Bluetooth são detectados sozinhos e têm prioridade.");
             if (st.capAction >= 0)
             {
                 const int k = GetKeyPressed();
@@ -504,7 +510,7 @@ namespace ui
                     group = a.group;
                     char cid[64];
                     std::snprintf(cid, sizeof cid, "grp_%s", a.group);
-                    std::string up = a.group;
+                    std::string up = tr(a.group);
                     for (auto &c : up) c = (char)std::toupper((unsigned char)c);
                     // toupper is ASCII-only: upper-case the accented letters used in the group names by hand
                     static const char *const lower[][2] = {{"õ", "Õ"}, {"ã", "Ã"}, {"â", "Â"}, {"ç", "Ç"}, {"é", "É"}, {"á", "Á"}};
@@ -523,7 +529,7 @@ namespace ui
                     rlImGuiImageSize(&icon->second, 30, 30);
                     ImGui::SameLine(0, 12);
                 }
-                ImGui::TextUnformatted(a.label);
+                ImGui::TextUnformatted(tr(a.label));
                 for (int slot = 1; slot >= 0; --slot)
                 {
                     const int code = app.s.keys[a.id][slot];
@@ -537,14 +543,14 @@ namespace ui
                     ImGui::PushID(slot);
                     ImGui::PushStyleColor(ImGuiCol_Button, C(cap ? kAccentDim : kRaised));
                     if (conflict) ImGui::PushStyleColor(ImGuiCol_Text, C(kWarn));
-                    if (ImGui::Button(cap ? "pressione…" : App::keyName(code).c_str(), {126, 0}))
+                    if (ImGui::Button(cap ? tr("pressione…") : App::keyName(code).c_str(), {126, 0}))
                     {
                         st.capAction = i;
                         st.capSlot = slot;
                     }
                     if (conflict) ImGui::PopStyleColor();
                     ImGui::PopStyleColor();
-                    if (conflict && ImGui::IsItemHovered()) ImGui::SetTooltip("Esta tecla também está em outra ação");
+                    if (conflict && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Esta tecla também está em outra ação"));
                     if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) app.s.keys[a.id][slot] = 0;
                     ImGui::PopID();
                 }
@@ -558,17 +564,16 @@ namespace ui
             ImGui::SliderInt("##sens", &app.s.mouseSens, 1, 100, "%d%%");
             endCard();
             ImGui::PushStyleColor(ImGuiCol_Text, C(kDim));
-            ImGui::TextUnformatted("Dica: botão direito em uma tecla remove o atalho.");
+            ImGui::TextUnformatted(tr("Dica: botão direito em uma tecla remove o atalho."));
             ImGui::PopStyleColor();
         }
 
         void pageMods(App &app, State &)
         {
-            header("Mods", "Pacotes em mods/<nome>/mod.ini. Cada um pode definir variáveis de ambiente e comandos de instalação.");
             if (app.mods.empty())
             {
                 ImGui::PushStyleColor(ImGuiCol_Text, C(kDim));
-                ImGui::TextUnformatted("Nenhum mod encontrado em mods/.");
+                ImGui::TextUnformatted(tr("Nenhum mod encontrado em mods/."));
                 ImGui::PopStyleColor();
             }
             for (auto &m : app.mods)
@@ -595,10 +600,10 @@ namespace ui
         {
             beginCard("author", nullptr);
             ImGui::PushFont(g_title, 52);
-            ImGui::TextUnformatted("Feito por Pedro Braga");
+            ImGui::TextUnformatted(tr("Feito por Pedro Braga"));
             ImGui::PopFont();
             ImGui::PushStyleColor(ImGuiCol_Text, C(kDim));
-            ImGui::TextWrapped("Launcher do Silent Hill Origins recompilado: o jogo do PS2 traduzido por recompilação estática para rodar de forma nativa, sem emulação.");
+            ImGui::TextWrapped("%s", tr("Launcher do Silent Hill Origins recompilado: o jogo do PS2 traduzido por recompilação estática para rodar de forma nativa, sem emulação."));
             ImGui::PopStyleColor();
             endCard();
 
@@ -633,9 +638,8 @@ namespace ui
         void pageAdvanced(App &app, State &)
         {
             Settings &s = app.s;
-            header("Avançado", "Opções de diagnóstico e o ambiente que será passado ao jogo.");
             beginCard("adv", "JOGO");
-            rowLabel("Idioma", "português usa a tradução com acentos");
+            rowLabel("Idioma do jogo", "português usa a tradução com acentos");
             {
                 static const char *codes[] = {"pt", "en", "fr", "de", "it", "es"};
                 static const char *names[] = {"Português (Brasil)", "English", "Français", "Deutsch", "Italiano", "Español"};
@@ -663,7 +667,7 @@ namespace ui
                 ImGui::Text("%s", kv.first.c_str());
                 ImGui::PopStyleColor();
                 ImGui::SameLine(260);
-                ImGui::TextUnformatted(kv.second.empty() ? "(vazio)" : kv.second.c_str());
+                ImGui::TextUnformatted(kv.second.empty() ? tr("(vazio)") : kv.second.c_str());
             }
             endCard();
         }
@@ -808,7 +812,7 @@ namespace ui
         ImGui::SetCursorPos({50, ImGui::GetCursorPosY() + 3});
         ImGui::PushStyleColor(ImGuiCol_Text, C(IM_COL32(120, 120, 126, 255)));
         ImGui::PushFont(nullptr, 22);
-        ImGui::TextUnformatted("por Pedro Braga");
+        ImGui::TextUnformatted(tr("por Pedro Braga"));
         ImGui::PopFont();
         ImGui::PopStyleColor();
 
@@ -835,8 +839,8 @@ namespace ui
                 dl->AddRectFilled(p, {p.x + rw, p.y + rh}, IM_COL32(255, 255, 255, (int)(12 * hv * (1.0f - a))), 10);
             const ImU32 rest = hov ? kText : kDim;
             navIcon(dl, i, {p.x + 28, p.y + rh / 2}, mix(rest, kAccent, a));
-            const ImVec2 ts = ImGui::CalcTextSize(pages[i]);
-            dl->AddText({p.x + 54, p.y + (rh - ts.y) / 2}, mix(rest, kText, a), pages[i]);
+            const ImVec2 ts = ImGui::CalcTextSize(tr(pages[i]));
+            dl->AddText({p.x + 54, p.y + (rh - ts.y) / 2}, mix(rest, kText, a), tr(pages[i]));
             ImGui::PopID();
         }
 
@@ -851,11 +855,13 @@ namespace ui
         dl->AddCircleFilled({pad + 6, dy}, 4, sc);
         if (running)
             dl->AddCircle({pad + 6, dy}, 4 + 3 * (0.5f + 0.5f * std::sin((float)GetTime() * 4)), IM_COL32(86, 200, 120, 90), 0, 1.5f);
-        const char *stxt = running ? "Jogo em execução" : (ready ? "Pronto para jogar" : "Motor não compilado");
+        const char *stxt = tr(running ? "Jogo em execução" : (ready ? "Pronto para jogar" : "Motor não compilado"));
         dl->AddText({pad + 20, dy - ImGui::GetTextLineHeight() / 2}, running ? kText : kDim, stxt);
 
         ImGui::SetCursorPos({pad, fy});
-        ImGui::PushFont(g_big, fitSize(g_big, 38, "EXTRAINDO 100%", rail - pad * 2 - 24));
+        char playLabel[32];
+        std::snprintf(playLabel, sizeof playLabel, tr("EXTRAINDO %d%%"), 100); // the longest label sets the size
+        ImGui::PushFont(g_big, fitSize(g_big, 38, playLabel, rail - pad * 2 - 24));
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 12);
         const float ph = anim(ImGui::GetID("playhov"), g_playHover ? 1.0f : 0.0f, 18.0f);
         const ImU32 playCol = running ? mix(kRaised, kLine, ph) : mix(kAccent, IM_COL32(245, 78, 72, 255), ph);
@@ -878,11 +884,10 @@ namespace ui
             g_launchAfterExtract = false;
             if (app.extractError().empty()) app.launch();
         }
-        char playLabel[32];
         if (app.extracting)
-            std::snprintf(playLabel, sizeof playLabel, "EXTRAINDO %d%%", int(app.extractProgress.load() * 100.0));
+            std::snprintf(playLabel, sizeof playLabel, tr("EXTRAINDO %d%%"), int(app.extractProgress.load() * 100.0));
         else
-            std::snprintf(playLabel, sizeof playLabel, "%s", running ? "ENCERRAR" : "JOGAR");
+            std::snprintf(playLabel, sizeof playLabel, "%s", tr(running ? "ENCERRAR" : "JOGAR"));
         if (ImGui::Button(playLabel, {rail - pad * 2, btnH}) && !app.extracting)
         {
             if (running) app.stop();
@@ -902,20 +907,20 @@ namespace ui
             int active = 0;
             for (const auto &m : app.mods) active += m.enabled;
             char v[5][64];
-            std::snprintf(v[0], 64, "%d × %d%s", rw, rh, s.fullscreen ? " · cheia" : "");
+            std::snprintf(v[0], 64, "%d × %d%s%s", rw, rh, s.fullscreen ? " · " : "", s.fullscreen ? tr("cheia") : "");
             std::snprintf(v[1], 64, "%d fps", s.tickRate);
-            std::snprintf(v[2], 64, "Nativo · %d×", s.internalScale);
+            std::snprintf(v[2], 64, "%s · %d×", tr("Nativo"), s.internalScale);
             std::snprintf(v[3], 64, "%s", s.widescreen ? "16:9" : "4:3");
-            std::snprintf(v[4], 64, "%d %s", active, active == 1 ? "ativo" : "ativos");
+            std::snprintf(v[4], 64, "%d %s", active, tr(active == 1 ? "ativo" : "ativos"));
             static const char *keys[] = {"Janela", "Quadros", "Gráficos", "Proporção", "Mods"};
             const float ch = 168, cy = fy - 58 - 16 - ch;
             dl->AddRectFilled({pad, cy}, {rail - pad, cy + ch}, kPanel, 10);
             dl->AddRect({pad, cy}, {rail - pad, cy + ch}, kLine, 10);
-            dl->AddText({pad + 14, cy + 12}, kAccent, "CONFIGURAÇÃO ATUAL");
+            dl->AddText({pad + 14, cy + 12}, kAccent, tr("CONFIGURAÇÃO ATUAL"));
             for (int i = 0; i < 5; ++i)
             {
                 const float ty = cy + 42 + i * 24;
-                dl->AddText({pad + 14, ty}, kDim, keys[i]);
+                dl->AddText({pad + 14, ty}, kDim, tr(keys[i]));
                 const ImVec2 ts = ImGui::CalcTextSize(v[i]);
                 dl->AddText({rail - pad - 14 - ts.x, ty}, kText, v[i]);
             }
@@ -937,16 +942,16 @@ namespace ui
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, st.pageT);
         ImGui::SetCursorPos({rail + 18 - (1.0f - st.pageT) * 16, 20});
         ImGui::PushFont(g_title, 52);
-        ImGui::TextUnformatted(titles[st.page]);
+        ImGui::TextUnformatted(tr(titles[st.page]));
         ImGui::PopFont();
         ImGui::SetCursorPos({rail + 20, ImGui::GetCursorPosY() - 2});
         ImGui::PushStyleColor(ImGuiCol_Text, C(kDim));
-        ImGui::TextUnformatted(subs[st.page]);
+        ImGui::TextUnformatted(tr(subs[st.page]));
         ImGui::PopStyleColor();
         ImGui::PopStyleVar();
         if ((st.page == 2 && app.s.inputDevice == 0) || st.page == 3)
         {
-            const char *label = st.page == 2 ? "Restaurar padrão" : "Recarregar";
+            const char *label = tr(st.page == 2 ? "Restaurar padrão" : "Recarregar");
             const float bw = 170;
             ImGui::SetCursorPos({w - 30 - bw, 34});
             ImGui::PushStyleColor(ImGuiCol_Button, C(kRaised));
@@ -955,6 +960,13 @@ namespace ui
                 if (st.page == 2) app.resetKeys(); else app.scanMods();
             }
             ImGui::PopStyleColor();
+        }
+
+        if (st.page == 0)
+        {
+            const float sw = 220;
+            ImGui::SetCursorPos({w - 30 - sw, 34});
+            languageSelector(app, sw);
         }
 
         ImGui::SetCursorPos({rail, hb + 1});

@@ -25,7 +25,7 @@ C++ nativo.
 | `tools/PS2Recomp/ps2xIOP` | IOP; código recompilado em `src/emulator/black_iop_recompiled.inc` (gerado) |
 | `ps2recomp/gpu/native` | renderizador nativo (Metal/Vulkan, `gpu.h`), shaders MSL e GLSL, efeitos (nitidez, AO, SMAA) |
 | `ps2recomp/diagnostics` | geradores (`iop_recompile.py`, `vu1_recompile.cpp`), `gs_replay.cpp` |
-| `launcher/` | launcher (ImGui) — o "Silent Hill Origins.exe" |
+| `launcher/` | launcher (ImGui) — o "Silent Hill Origins.exe"; textos em português no código, inglês em `src/i18n.cpp` (texto novo: pôr nos dois e rodar `i18n_test`) |
 | `recomp/disc` | disco extraído pelo launcher (`.layout` + arquivos) |
 | `recomp/diagnostics` | dumps de GS, traços de VU, imagens capturadas (dados do jogo: locais) |
 | `docs/WINDOWS.md` | como compilar e testar no Windows |

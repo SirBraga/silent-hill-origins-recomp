@@ -166,6 +166,8 @@ namespace launcher
         s.softOn = get(ini, "video", "soft_shadows_on", "0") == "1";
         s.soft = std::clamp((float)std::atof(get(ini, "video", "soft_shadows", "0.6").c_str()), 0.05f, 1.0f);
         s.language = get(ini, "game", "language", "pt");
+        s.uiLanguage = languageFromCode(get(ini, "launcher", "language", "pt"));
+        setLanguage(s.uiLanguage);
         s.inputDevice = std::clamp(toInt(get(ini, "input", "device", "0"), 0), 0, 1);
         s.mouseSens = std::clamp(toInt(get(ini, "input", "mouse_sens", "50"), 50), 1, 100);
         s.showFps = get(ini, "advanced", "show_fps", "0") == "1";
@@ -182,10 +184,17 @@ namespace launcher
         pendingMods_ = get(ini, "mods", "enabled");
     }
 
+    void App::setUiLanguage(Language language)
+    {
+        s.uiLanguage = language;
+        setLanguage(language);
+        save();
+    }
+
     void App::save() const
     {
         std::ofstream f(settingsPath());
-        f << "[game]\niso=" << s.iso << "\nlanguage=" << s.language << "\n\n[video]\nresolution=" << s.resolution << "\ncustom_w=" << s.customW << "\ncustom_h=" << s.customH
+        f << "[launcher]\nlanguage=" << languageCode(s.uiLanguage) << "\n\n[game]\niso=" << s.iso << "\nlanguage=" << s.language << "\n\n[video]\nresolution=" << s.resolution << "\ncustom_w=" << s.customW << "\ncustom_h=" << s.customH
           << "\nfullscreen=" << s.fullscreen << "\nwidescreen=" << s.widescreen << "\ntick_rate=" << s.tickRate
           << "\ninternal_scale=" << s.internalScale << "\ngamma=" << s.gamma
           << "\naa=" << s.aa << "\nsharpen_on=" << s.sharpenOn << "\nsharpen=" << s.sharpen
@@ -263,7 +272,7 @@ namespace launcher
             fs::current_path(cwd, ec);
             if (rc != 0)
             {
-                status = "O mod \"" + m.name + "\" falhou ao " + (on ? "ativar" : "desativar") + " (código " + std::to_string(rc) + ")";
+                status = message(on ? "O mod \"%s\" falhou ao ativar (código %s)" : "O mod \"%s\" falhou ao desativar (código %s)", {m.name, std::to_string(rc)});
                 return;
             }
         }
@@ -530,13 +539,13 @@ namespace launcher
                 {
                     if (!error.empty()) break;
                     std::ofstream o(fs::path(out) / f.path, std::ios::binary);
-                    if (!o) { error = "Não foi possível criar " + f.path; break; }
+                    if (!o) { error = message("Não foi possível criar %s", {f.path}); break; }
                     in.seekg(std::streamoff(f.lba) * 2048);
                     for (uint64_t left = f.size; left;)
                     {
                         const size_t n = size_t(std::min<uint64_t>(left, chunk.size()));
                         in.read(chunk.data(), std::streamsize(n));
-                        if (!in) { error = "Falha ao ler " + f.path; break; }
+                        if (!in) { error = message("Falha ao ler %s", {f.path}); break; }
                         o.write(chunk.data(), std::streamsize(n));
                         left -= n;
                         done += n;
@@ -616,7 +625,7 @@ namespace launcher
         if (!discReady())
         {
             const auto info = inspectIso(s.iso);
-            if (!info.exists) { status = s.iso.empty() ? "Escolha a ISO do jogo (ela é extraída uma vez; depois não é mais necessária)" : "ISO não encontrada: " + s.iso; return false; }
+            if (!info.exists) { status = s.iso.empty() ? "Escolha a ISO do jogo (ela é extraída uma vez; depois não é mais necessária)" : message("ISO não encontrada: %s", {s.iso}); return false; }
             startExtract();
             status = "Extraindo o disco para recomp/disc (só na primeira vez)…";
             return false;
@@ -635,7 +644,7 @@ namespace launcher
             fs::create_directories(fs::path(elf).parent_path(), ec);
             if (fs::exists(fromDisc, ec)) fs::copy_file(fromDisc, elf, ec);
         }
-        if (!fs::exists(elf, ec)) { status = "ELF não encontrado: " + elf; return false; }
+        if (!fs::exists(elf, ec)) { status = message("ELF não encontrado: %s", {elf}); return false; }
         const auto env = buildEnv();
 #if defined(_WIN32)
         for (const auto &kv : env) SetEnvironmentVariableA(kv.first.c_str(), kv.second.c_str());
@@ -714,7 +723,7 @@ namespace launcher
         if (c >= KEY_KP_0 && c <= KEY_KP_9) return "Num " + std::to_string(c - KEY_KP_0);
         switch (c)
         {
-        case KEY_SPACE: return "Espaço";
+        case KEY_SPACE: return tr("Espaço");
         case KEY_ESCAPE: return "Esc";
         case KEY_ENTER: return "Enter";
         case KEY_TAB: return "Tab";
@@ -723,12 +732,12 @@ namespace launcher
         case KEY_DOWN: return "↓";
         case KEY_LEFT: return "←";
         case KEY_RIGHT: return "→";
-        case KEY_LEFT_SHIFT: return "Shift esq.";
-        case KEY_RIGHT_SHIFT: return "Shift dir.";
-        case KEY_LEFT_CONTROL: return "Ctrl esq.";
-        case KEY_RIGHT_CONTROL: return "Ctrl dir.";
-        case KEY_LEFT_ALT: return "Alt esq.";
-        case KEY_RIGHT_ALT: return "Alt dir.";
+        case KEY_LEFT_SHIFT: return tr("Shift esq.");
+        case KEY_RIGHT_SHIFT: return tr("Shift dir.");
+        case KEY_LEFT_CONTROL: return tr("Ctrl esq.");
+        case KEY_RIGHT_CONTROL: return tr("Ctrl dir.");
+        case KEY_LEFT_ALT: return tr("Alt esq.");
+        case KEY_RIGHT_ALT: return tr("Alt dir.");
         case KEY_COMMA: return ",";
         case KEY_PERIOD: return ".";
         case KEY_SLASH: return "/";
@@ -750,6 +759,6 @@ namespace launcher
         case KEY_KP_DIVIDE: return "Num /";
         case KEY_KP_ENTER: return "Num Enter";
         }
-        return "Tecla " + std::to_string(c);
+        return tr("Tecla ") + std::to_string(c);
     }
 }

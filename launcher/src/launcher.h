@@ -1,5 +1,6 @@
 // Launcher model: settings, key bindings, mods, and starting the recompiled game.
 #pragma once
+#include "i18n.h"
 #include <array>
 #include <atomic>
 #include <mutex>
@@ -40,7 +41,8 @@ namespace launcher
         bool widescreen = true;
         int tickRate = 60;                // frames per second: 30 (the console's) or 60
         int internalScale = 4;            // 1..4 times the PS2 resolution
-        std::string language = "pt";      // pt (Brazilian Portuguese, the overlay) or en, fr, de, it, es
+        Language uiLanguage = Language::Portuguese; // the launcher's own texts
+        std::string language = "pt";      // the game: pt (Brazilian Portuguese, the overlay) or en, fr, de, it, es
         float gamma = 1.15f;              // > 1 lifts the dark tones (native renderer)
         // Optional picture effects of the native renderer; each can be switched off.
         int aa = 1;                       // polygon edge smoothing: 0 off, 1 FXAA, 2 SMAA
@@ -69,6 +71,7 @@ namespace launcher
 
         void load();
         void save() const;
+        void setUiLanguage(Language language);
         void resetKeys();
         void scanMods();
         void setMod(Mod &m, bool on);
