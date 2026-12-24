@@ -11,6 +11,7 @@ grep -A9 "PS2Recomp report" recomp/recomp.log | sed -n '4p;10p'
 find $R/src/runner -maxdepth 1 \( -name 'sub_*.cpp' -o -name 'entry_*.cpp' -o -name 'register_functions.cpp' \) -delete
 cp recomp/output/*.cpp $R/src/runner/
 cp recomp/output/*.h $R/include/
+cp ps2recomp/overrides/*.h $R/src/runner/
 cp ps2recomp/overrides/*.cpp $R/src/runner/ && for f in ps2recomp/overrides/*.cpp; do mv "$R/src/runner/$(basename "$f")" "$R/src/runner/zz_$(basename "$f")"; done
 ninja -C $P/out/rt -j6 ps2EntryRunner || { echo "RUNNER BUILD FAILED"; exit 1; }
 echo "REBUILD DONE"

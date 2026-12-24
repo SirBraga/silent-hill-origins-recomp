@@ -1,4 +1,5 @@
 #include "ps2_debug_panel.h"
+#include "ps2_cheats.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "ps2_log.h"
@@ -2271,6 +2272,7 @@ void PS2DebugPanel::setMenuOpen(PS2Runtime &runtime, bool open)
         }
     }
     m_menuOpen = open;
+    m_menuCheats = false;
     // The picture goes first, while every thread still runs: pausing first could leave a thread that holds the GS
     // waiting for the paused game.
     runtime.gs().setNativeOverlay(open);
@@ -2282,23 +2284,77 @@ void PS2DebugPanel::setMenuOpen(PS2Runtime &runtime, bool open)
 #endif
 }
 
-bool PS2DebugPanel::drawMenu(PS2Runtime &runtime)
+void PS2DebugPanel::drawCheatsPage(PS2Runtime &runtime, float scale)
+{
+#if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
+    const ImVec2 button{-1.0f, 32.0f * scale};
+    const auto help = [scale](const char *text)
+    {
+        ImGui::SetWindowFontScale(scale * 0.95f);
+        ImGui::TextDisabled("%s", text);
+        ImGui::SetWindowFontScale(scale * 1.15f);
+    };
+    ps2_cheats::Page &page = ps2_cheats::page();
+    ImGui::TextColored({0.9f, 0.2f, 0.18f, 1.0f}, "CHEATS");
+    ImGui::Separator();
+    if (ImGui::Button("Voltar", button))
+        m_menuCheats = false;
+    ImGui::Spacing();
+    for (ps2_cheats::Toggle &toggle : page.toggles)
+    {
+        bool on = toggle.on.load(std::memory_order_relaxed);
+        if (ImGui::Checkbox(toggle.label, &on))
+            toggle.on.store(on, std::memory_order_relaxed);
+        help(toggle.help);
+    }
+    ImGui::Spacing();
+    ImGui::Separator();
+    const bool inGame = page.inGame && page.inGame(runtime.memory().getRDRAM());
+    const float gap = ImGui::GetStyle().ItemSpacing.x;
+    const float columns = float(std::max<size_t>(page.actions.size(), 1u));
+    const ImVec2 half{(ImGui::GetContentRegionAvail().x - gap * (columns - 1.0f)) / columns, button.y};
+    bool waiting = false;
+    for (ps2_cheats::Action &action : page.actions)
+    {
+        const bool requested = action.requested.load(std::memory_order_relaxed);
+        waiting = waiting || requested;
+        if (&action != &page.actions.front())
+            ImGui::SameLine();
+        ImGui::BeginDisabled(!inGame || requested);
+        if (ImGui::Button(action.label, half))
+            action.requested.store(true, std::memory_order_relaxed);
+        ImGui::EndDisabled();
+        if (action.help[0] && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("%s", action.help);
+    }
+    help(waiting ? "Será feito quando você voltar ao jogo." : inGame ? "Vale uma vez, ao clicar." : "Disponível só durante o jogo.");
+    ImGui::BeginDisabled(ps2_cheats::activeCount() == 0);
+    if (ImGui::Button("Desligar todos", button))
+        ps2_cheats::switchAllOff();
+    ImGui::EndDisabled();
+    help("Voltam desligados ao abrir o jogo de novo.");
+#else
+    (void)runtime;
+    (void)scale;
+#endif
+}
+
+bool PS2DebugPanel::drawMainPage(PS2Runtime &runtime, float scale)
 {
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
     bool keepRunning = true;
-    rlImGuiBegin();
-    const ImVec2 screen = ImGui::GetIO().DisplaySize;
-    const float k = std::max(1.0f, screen.y / 540.0f); // the default font is small on large windows
-    ImGui::GetBackgroundDrawList()->AddRectFilled({0, 0}, screen, IM_COL32(0, 0, 0, 200));
-    ImGui::SetNextWindowPos({screen.x * 0.5f, screen.y * 0.5f}, ImGuiCond_Always, {0.5f, 0.5f});
-    ImGui::SetNextWindowSize({360.0f * k, 0.0f}, ImGuiCond_Always);
-    ImGui::Begin("##menu", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
-    ImGui::SetWindowFontScale(k * 1.15f);
     ImGui::TextColored({0.9f, 0.2f, 0.18f, 1.0f}, "PAUSADO");
     ImGui::Separator();
-    const ImVec2 button{-1.0f, 32.0f * k};
+    const ImVec2 button{-1.0f, 32.0f * scale};
     if (ImGui::Button("Continuar", button))
         setMenuOpen(runtime, false);
+    if (ps2_cheats::available())
+    {
+        const int active = ps2_cheats::activeCount();
+        const std::string label = active ? "Cheats (" + std::to_string(active) + (active == 1 ? " ligado)" : " ligados)") : std::string("Cheats");
+        if (ImGui::Button((label + "###cheats").c_str(), button))
+            m_menuCheats = true;
+    }
     ImGui::Spacing();
     ImGui::TextDisabled("GRÁFICOS");
     ImGui::SetNextItemWidth(-1.0f);
@@ -2363,9 +2419,9 @@ bool PS2DebugPanel::drawMenu(PS2Runtime &runtime)
         runtime.gs().setNativeOption("smaa", m_menuAa == 2 ? 1.0f : 0.0f);
         writeLauncherVideoKey("aa", std::to_string(m_menuAa));
     }
-    static const char *scales[] = {"(sem mudança)", "1x", "2x", "3x", "4x"};
+    static const char *scales[] = {"(sem mudança)", "1x", "2x", "3x", "4x", "5x", "6x"};
     ImGui::SetNextItemWidth(-1.0f);
-    if (ImGui::Combo("##scale", &m_menuScale, scales, 5) && m_menuScale > 0)
+    if (ImGui::Combo("##scale", &m_menuScale, scales, IM_ARRAYSIZE(scales)) && m_menuScale > 0)
         writeLauncherVideoKey("internal_scale", std::to_string(m_menuScale));
     ImGui::TextDisabled(m_menuScale > 0 ? "Resolução interna: vale ao abrir o jogo de novo" : "Resolução interna");
     ImGui::Spacing();
@@ -2374,6 +2430,31 @@ bool PS2DebugPanel::drawMenu(PS2Runtime &runtime)
     if (ImGui::Button("Fechar o jogo", button))
         keepRunning = false;
     ImGui::PopStyleColor();
+    return keepRunning;
+#else
+    (void)runtime;
+    (void)scale;
+    return true;
+#endif
+}
+
+bool PS2DebugPanel::drawMenu(PS2Runtime &runtime)
+{
+#if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
+    bool keepRunning = true;
+    rlImGuiBegin();
+    const ImVec2 screen = ImGui::GetIO().DisplaySize;
+    const float k = std::max(1.0f, screen.y / 540.0f); // the default font is small on large windows
+    ImGui::GetBackgroundDrawList()->AddRectFilled({0, 0}, screen, IM_COL32(0, 0, 0, 200));
+    ImGui::SetNextWindowPos({screen.x * 0.5f, screen.y * 0.5f}, ImGuiCond_Always, {0.5f, 0.5f});
+    ImGui::SetNextWindowSize({360.0f * k, 0.0f}, ImGuiCond_Always);
+    ImGui::SetNextWindowSizeConstraints({0.0f, 0.0f}, {screen.x, screen.y}); // the mouse wheel reaches what does not fit
+    ImGui::Begin("##menu", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::SetWindowFontScale(k * 1.15f);
+    if (m_menuCheats)
+        drawCheatsPage(runtime, k);
+    else
+        keepRunning = drawMainPage(runtime, k);
     ImGui::End();
     rlImGuiEnd();
     if (m_menuTestShot)
@@ -2412,7 +2493,7 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
     const bool inFrame = g_ps2xDebugUiFrameActive.load(std::memory_order_acquire);
 
     // PS2X_MENU_TEST=<seconds>: opens the menu by itself after that long, saves menu-test.png a second later and
-    // quits (checks the menu without anyone at the keyboard).
+    // quits (checks the menu without anyone at the keyboard). PS2X_MENU_TEST_PAGE=cheats: on the cheats page.
     static const double menuTest = [] { const char *v = std::getenv("PS2X_MENU_TEST"); return v ? std::atof(v) : 0.0; }();
     if (menuTest > 0.0)
     {
@@ -2421,6 +2502,8 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
         {
             setMenuOpen(runtime, true);
             openedAt = GetTime();
+            const char *testPage = std::getenv("PS2X_MENU_TEST_PAGE");
+            m_menuCheats = testPage && std::strcmp(testPage, "cheats") == 0;
         }
         else if (m_menuOpen && openedAt > 0.0 && GetTime() > openedAt + 1.5)
             m_menuTestShot = true; // taken right after the menu is drawn (drawMenu)
