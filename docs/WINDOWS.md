@@ -28,17 +28,24 @@ O repositório inteiro tem cerca de 28 GB; o necessário fica em uns 6 GB.
 
 ## Build
 
-Os comandos abaixo rodam na raiz do repositório (PowerShell ou Git Bash). `-DCMAKE_TOOLCHAIN_FILE` aponta para o
+Os comandos abaixo rodam na raiz do repositório, no Git Bash. `-DCMAKE_TOOLCHAIN_FILE` aponta para o
 mesmo arquivo usado no Mac, que agora também funciona com host Windows.
 
+O caminho do toolchain precisa ser absoluto: o CMake 4.5 não acha o relativo. O zip do ffmpeg vai como caminho comum
+(`C:/...`): com `file:///C:/...` o CMake procura `/C:/...` e falha. Os logs detalhados (`PS2X_ENABLE_AGRESSIVE_LOGS`,
+ligados por padrão no CMake) deixam o jogo num carregamento sem fim.
+
 ```bash
+RAIZ="$(cygpath -m "$PWD")"
+
 # 1. Runtime (o jogo): uns 5 a 10 minutos; o código do EE gerado é grande
 cmake -S tools/PS2Recomp -B tools/PS2Recomp/out/rt -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_TOOLCHAIN_FILE=cmake/windows-x64.cmake \
+  -DCMAKE_TOOLCHAIN_FILE="$RAIZ/cmake/windows-x64.cmake" \
   -DPS2X_BUILD_RUNTIME=ON -DPS2X_BUILD_RECOMP=OFF -DPS2X_BUILD_ANALYZER=OFF -DPS2X_BUILD_STUDIO=OFF -DPS2X_BUILD_TEST=OFF \
   -DPS2X_ENABLE_SDL_GPU_GS_BACKEND=OFF -DPS2X_ENABLE_DEBUG_UI=ON -DPS2X_SHOW_WINDOWS_CONSOLE=ON \
   -DPS2X_RUNNER_OUTPUT_NAME=SilentHillOriginsRecompiled "-DPS2X_WINDOW_TITLE=Silent Hill Origins - Recompiled" \
-  -DPS2X_FFMPEG_PREBUILT_URL=file:///C:/caminho/ffmpeg-n7.1-241205-lgpl-amd64-shared.zip
+  -DPS2X_ENABLE_AGRESSIVE_LOGS=OFF -DPS2X_ENABLE_IOP_RPC_TRACE=OFF \
+  -DPS2X_FFMPEG_PREBUILT_URL=C:/caminho/ffmpeg-n7.1-241205-lgpl-amd64-shared.zip
 ninja -C tools/PS2Recomp/out/rt ps2EntryRunner
 # as DLLs do ffmpeg (e suas dependências: SDL2, OpenEXR, jxl...) ficam ao lado do executável:
 cp tools/PS2Recomp/out/rt/ThirdParty/ffmpeg-prefix/src/ffmpeg_external/bin/*.dll tools/PS2Recomp/out/rt/ps2xRuntime/
@@ -47,7 +54,7 @@ cp tools/PS2Recomp/out/rt/ThirdParty/ffmpeg-prefix/src/ffmpeg_external/bin/*.dll
 bash ps2recomp/gpu/build.sh
 
 # 3. Launcher
-cmake -S launcher -B launcher/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=cmake/windows-x64.cmake
+cmake -S launcher -B launcher/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$RAIZ/cmake/windows-x64.cmake"
 ninja -C launcher/build
 ```
 

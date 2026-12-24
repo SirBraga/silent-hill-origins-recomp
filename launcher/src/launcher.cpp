@@ -1,4 +1,5 @@
 #include "launcher.h"
+#include "cd_overlay.h"
 #include <raylib.h>
 
 #include <algorithm>
@@ -314,6 +315,21 @@ namespace launcher
 #endif
     }
 
+    // The language overlay for the extracted disc; empty when there is none or it does not fit this disc.
+    std::string App::overlayPath() const
+    {
+        const fs::path name = s.language == "pt" ? "sho_ptbr.ovl" : "sho_pc.ovl";
+        const fs::path original = fs::path(root) / "ps2recomp" / name, rebased = fs::path(discDir()) / ("." + name.string());
+        std::error_code ec;
+        if (!fs::exists(original, ec)) return "";
+        switch (fitOverlay(original, discDir(), rebased))
+        {
+        case OverlayFit::Original: return original.string();
+        case OverlayFit::Rebased: return rebased.string();
+        default: return "";
+        }
+    }
+
     std::vector<std::pair<std::string, std::string>> App::buildEnv() const
     {
         std::vector<std::pair<std::string, std::string>> e;
@@ -367,9 +383,7 @@ namespace launcher
         // Language: Portuguese takes the English slot, with its text and accented font laid over the disc image. The
         // other languages get their save messages rewritten for the PC (a save file, not a memory card).
         e.push_back({"SHO_LANGUAGE", s.language});
-        const fs::path overlay = fs::path(root) / (s.language == "pt" ? "ps2recomp/sho_ptbr.ovl" : "ps2recomp/sho_pc.ovl");
-        std::error_code ec;
-        if (fs::exists(overlay, ec)) e.push_back({"PS2X_CD_OVERLAY", overlay.string()});
+        if (const std::string overlay = overlayPath(); !overlay.empty()) e.push_back({"PS2X_CD_OVERLAY", overlay});
         if (s.showFps) e.push_back({"SHO_FPS", "1"});
         if (s.debug) e.push_back({"PS2X_DEBUG", "1"});
         e.push_back({"PS2X_VIF1_THREAD", "1"});
@@ -658,7 +672,8 @@ namespace launcher
         }
         pid_ = p;
 #endif
-        status = "Jogo em execução";
+        const bool noOverlay = std::none_of(env.begin(), env.end(), [](const auto &kv) { return kv.first == "PS2X_CD_OVERLAY"; });
+        status = noOverlay ? "Jogo em execução, com os textos da própria ISO (a tradução do projeto não se encaixa nela)" : "Jogo em execução";
         return true;
     }
 

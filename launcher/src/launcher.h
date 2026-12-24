@@ -76,6 +76,7 @@ namespace launcher
         std::string runnerPath() const;
         bool runnerExists() const;
         std::vector<std::pair<std::string, std::string>> buildEnv() const;
+        std::string overlayPath() const;
         bool launch();
         void stop();
         bool running();

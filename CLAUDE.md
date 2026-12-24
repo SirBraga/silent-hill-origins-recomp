@@ -42,34 +42,33 @@ C++ nativo.
 
 ## Pendências, em ordem
 
-1. **Windows, "Não respondendo" em 1×.** Correção provável já no código: com o menu ESC fechado, a janela não troca
-   mais o buffer do OpenGL, porque ficava coberta pela janela-filha do Vulkan. Ainda não foi confirmada no Windows.
-   Um vigia imprime `[window] ... has been in '<etapa>'` quando o laço da janela trava mais de 1 s.
-2. **Windows, 4× não funciona (NVIDIA GTX 1660 Ti).** A partir do vídeo do logo, o GS fica de 5 a 12 s ocupado por
-   quadro. No Mac, Metal e Vulkan (MoltenVK) rodam o 4× normalmente. Descartados: vazamento de memória de vídeo e o
-   limite de 256 MB de memória visível pela CPU. A linha `[hitch]` agora separa leituras, VRAM→alvos, apresentação
-   e esperas pela GPU.
-3. **Windows, IOP a 96–98% de um núcleo**, contra 7% no Mac. `[IOP stats]` mostra instruções por segundo; comparar
-   com o Mac para ver se algum laço de espera do jogo não está sendo encurtado no Windows.
-4. **Menu ESC preto no Windows** (provavelmente a mesma causa do item 1).
-5. **VU: entradas no meio de blocos.** O gerador `ps2recomp/diagnostics/vu1_recompile.cpp` já tem a mudança, que
+1. **Windows, menu ESC preto:** confirmar com o jogo aberto. Correção provável já no código: a janela só troca o
+   buffer do OpenGL com o menu ESC aberto; com ele fechado, ficava coberta pela janela-filha do Vulkan.
+2. **Vídeo do menu, texto embaralhado:** conferir a imagem depois de uns minutos parado no menu. O travamento não
+   ocorreu mais (ver Resolvidas).
+3. **AO some nas transições de sala:** correção provável no código (quadro parado mantém os efeitos); falta um dump
+   de uma transição para confirmar.
+4. **VU: entradas no meio de blocos.** O gerador `ps2recomp/diagnostics/vu1_recompile.cpp` já tem a mudança, que
    ainda **não foi validada**; o código em `src/lib/vu/black_vu1_recompiled*` é a versão anterior, que é válida. O
    traço de gameplay mostra 0,9% dos ciclos de VU no interpretador, por desvios que caem no meio de blocos diretos.
    Para aplicar, rodar `ps2recomp/rebuild_vu.sh` e exigir `mismatches=0` no `ps2x_vu1_trace_replay`.
-6. **Sombra da lanterna serrilhada (pedido do usuário, opcional: "sombras suaves").**
-   - O jogo desenha um mapa de sombra de 256×256 no canto do buffer do quadro, no começo de cada quadro, e o projeta
-     como textura T8 de 256×256 (`tex=16064`, `TEX1` com o filtro "vizinho mais próximo"); em 4× as bordas viram
-     degraus.
-   - Ideias:
-     - manter o mapa na resolução interna, sem cair para 256 (ver onde ele perde resolução: VRAM ou shuffle);
-     - filtrar a borda com várias amostras (PCF).
-   - Dump para validar: `recomp/diagnostics/gs-dump/maca2.gsdump`.
-7. **Vídeo do menu parando/texto embaralhado/travamento** depois de ficar parado no menu. Correção no código
-   (`CD.cpp`: `sceCdStSeek/SeekF` num stream ativo recomeça o stream para o MPEG; o jogo rebobina o `MENUW.PSS` com
-   `sceMpegReset` + `sceCdStSeekF` em `0x00182870`). Ainda não testada no jogo.
-8. **AO some nas transições de sala:** correção provável no código (quadro parado mantém os efeitos); falta um dump
-   de uma transição para confirmar.
-9. **Meta: 120 fps reais** (mais quadros de verdade, sem acelerar o jogo).
+5. **Meta: 120 fps reais** (mais quadros de verdade, sem acelerar o jogo).
+
+Resolvidas:
+- **Windows, 4× na GTX 1660 Ti** (`66a3928`): o renderizador lia memória write-combined. A thread do GS caiu de ~95%
+  para ~30% de um núcleo.
+- **Windows, IOP a 96–98% de um núcleo** (`a47b6b1`): esperas com prazo viravam espera ocupada; agora ~9%. Usar
+  `ps2x_wait::waitFor/waitUntil` em esperas novas.
+- **Windows, "Não respondendo" em 1×:** não ocorreu em 55 s de vídeos e menu em 1× na GTX 1660 Ti (2026-12-24), nem
+  numa sessão em 4× com cena 3D; nenhum aviso `[window]`. Se voltar, o vigia imprime
+  `[window] ... has been in '<etapa>'`.
+- **Vídeo do menu travando ao repetir** (`CD.cpp`, `sceCdStSeek/SeekF`): testado no Windows em 2026-12-24, duas
+  repetições do `MENUW.PSS` em duas instâncias, sempre a 30 quadros/s. `PS2X_MPEG_TRACE=1` mostra cada repetição.
+- **ISO modificada (ex.: tradução de fãs):** os arquivos do `SH.ARC` mudam de lugar e a sobreposição de idioma caía
+  por cima dos vizinhos. O launcher acha cada arquivo pelo hash e grava uma cópia ajustada em `recomp/disc`
+  (`launcher/src/cd_overlay.cpp`; teste: `ninja -C launcher/build cd_overlay_test`).
+- **Sombra da lanterna serrilhada:** opção "Sombras suaves" no launcher e no menu ESC
+  (`PS2X_GS_NATIVE_SOFT_SHADOWS`), desligada por padrão.
 
 ## Diagnóstico rápido
 
