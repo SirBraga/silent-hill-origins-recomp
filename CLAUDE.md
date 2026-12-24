@@ -37,6 +37,11 @@ C++ nativo.
 - **IOP:** recompilado. No Mac, 99,99% nativo (`PS2X_IOP_RECOMP_STATS=1`) e 0 diferenças no modo de verificação
   (`PS2X_IOP_RECOMP_VERIFY=16`).
 - **VU:** recompilado. Todos os programas do executável são recompilados (`ps2recomp/rebuild_vu.sh`).
+- **Cheats** (menu ESC > Cheats): `ps2recomp/overrides/sho_cheats.cpp` registra a página em `ps2_cheats.h`; o menu só
+  desenha o que foi registrado. Desligados por padrão e não são salvos. A tabela de cheats dos desenvolvedores
+  (0x338758) ficou no jogo, mas só é enviada ao entrar numa área; por isso os cheats são aplicados a cada quadro.
+  Teste: `ps2recomp/diagnostics/sho_cheats_test.cpp` (comando no topo do arquivo); com o jogo aberto,
+  `SHO_CHEATS=<nomes>` e `SHO_CHEATS_TRACE=1`. Falta confirmar em combate: morte com um golpe, munição e desgaste.
 - **Efeitos opcionais:** nitidez (CAS), oclusão de ambiente (a partir do Z) e SMAA. Todos são calculados sobre uma
   cópia da cena 3D tirada antes do 2D do jogo.
 
@@ -46,6 +51,10 @@ C++ nativo.
    buffer do OpenGL com o menu ESC aberto; com ele fechado, ficava coberta pela janela-filha do Vulkan.
 2. **Vídeo do menu, texto embaralhado:** conferir a imagem depois de uns minutos parado no menu. O travamento não
    ocorreu mais (ver Resolvidas).
+   A issue #5 mostra algo parecido no Windows: a caixa "sem jogo salvo" aparece, mas o texto dela não. Não reproduzido
+   na GTX 1660 Ti (o texto sai certo).
+   Com a ISO traduzida por fãs, a nossa tradução por cima deixa um bloco branco no rodapé do menu (o layout deles usa uma
+   textura que o nosso arquivo substitui); sem a sobreposição (`PS2X_CD_OVERLAY` vazio) o rodapé sai certo.
 3. **AO some nas transições de sala:** correção provável no código (quadro parado mantém os efeitos); falta um dump
    de uma transição para confirmar.
 4. **VU: entradas no meio de blocos.** O gerador `ps2recomp/diagnostics/vu1_recompile.cpp` já tem a mudança, que
@@ -67,6 +76,12 @@ Resolvidas:
 - **ISO modificada (ex.: tradução de fãs):** os arquivos do `SH.ARC` mudam de lugar e a sobreposição de idioma caía
   por cima dos vizinhos. O launcher acha cada arquivo pelo hash e grava uma cópia ajustada em `recomp/disc`
   (`launcher/src/cd_overlay.cpp`; teste: `ninja -C launcher/build cd_overlay_test`).
+- **Trocar de ISO:** o launcher só copiava o ELF para `orig/` na primeira vez; com outra ISO, o ELF antigo lia o disco novo
+  nos lugares errados (`[guest-fault]` ao começar o jogo). Agora compara e atualiza (`launcher/src/disc_elf.cpp`; teste:
+  `disc_elf_test`). A ISO dublada (Nemesis Fandubs) tem o mesmo código do ELF recompilado; só os dados mudam.
+- **Resolução interna até 6×** (issue #8, telas 4K): `kMaxInternalScale` em `launcher/src/launcher.h` e a lista do menu
+  ESC. O renderizador aceita até 8×. Na GTX 1660 Ti, cena da estrada: 4× = 3,7 ms de GPU (6,4 com todos os efeitos),
+  6× = 7,8 ms (13,5).
 - **Sombra da lanterna serrilhada:** opção "Sombras suaves" no launcher e no menu ESC
   (`PS2X_GS_NATIVE_SOFT_SHADOWS`), desligada por padrão.
 

@@ -10,7 +10,7 @@ um programa nativo, por isso roda leve e com imagem nítida.
 
 | Sistema | Situação | Download |
 |---|---|---|
-| **Windows** 10/11 64 bits | ✅ Jogável | 👉 **[Baixar para Windows](https://github.com/SirBraga/silent-hill-origins-recomp/releases/tag/v1.0-windows)** |
+| **Windows** 10/11 64 bits | ✅ Jogável | 👉 **[Baixar para Windows](https://github.com/SirBraga/silent-hill-origins-recomp/releases/tag/v1.1-windows)** |
 | **macOS** (Apple Silicon, M1 ou mais novo, macOS 13+) | ✅ Jogável | 👉 **[Baixar para Mac](https://github.com/SirBraga/silent-hill-origins-recomp/releases/tag/v1.0)** |
 
 Todas as versões ficam em [Releases](https://github.com/SirBraga/silent-hill-origins-recomp/releases).
@@ -20,8 +20,8 @@ Todas as versões ficam em [Releases](https://github.com/SirBraga/silent-hill-or
 
 ## ✨ O que tem de novo
 
-- **Imagem em alta resolução:** escolha 1×, 2×, 3× ou 4× a resolução original, em qualquer tamanho de
-  janela ou em tela cheia.
+- **Imagem em alta resolução:** de 1× a 6× a resolução original (6× para telas 4K), em qualquer
+  tamanho de janela ou em tela cheia.
 - **Widescreen 16:9** de verdade, sem esticar a imagem.
 - **60 quadros por segundo** (ou 30, como no original).
 - **Em português do Brasil:** todos os textos traduzidos, com acentos. Também dá para jogar em inglês
@@ -35,6 +35,8 @@ Todas as versões ficam em [Releases](https://github.com/SirBraga/silent-hill-or
 - **Launcher fácil:** escolha a ISO uma vez e jogue. Configurações de vídeo, idioma e controles ficam
   todas num só lugar.
 - **Menu dentro do jogo** (tecla ESC) para mudar opções sem sair.
+- **Cheats** no menu ESC, todos desligados por padrão: invencível, morte com um golpe, fôlego e munição infinitos,
+  armas que não quebram, velocidade dupla, encher a vida e revelar os mapas.
 - **Mods e pacotes de texturas.**
 
 Todas as melhorias vêm **desligadas**: sem mexer em nada, o jogo fica com o visual original, só que
@@ -42,7 +44,7 @@ mais nítido.
 
 ## 🎮 Como jogar (Windows)
 
-1. Baixe o `.zip` da [versão para Windows](https://github.com/SirBraga/silent-hill-origins-recomp/releases/tag/v1.0-windows)
+1. Baixe o `.zip` da [versão para Windows](https://github.com/SirBraga/silent-hill-origins-recomp/releases/tag/v1.1-windows)
    e extraia a pasta onde quiser. Ela precisa de uns **3 GB livres**.
 2. Abra **Silent Hill Origins.exe**. O programa não é assinado: se aparecer *"O Windows protegeu o
    computador"*, clique em **Mais informações** e depois em **Executar assim mesmo**.

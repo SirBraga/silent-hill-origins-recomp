@@ -6,7 +6,7 @@
 # the runtime must be configured with PS2X_ENABLE_AGRESSIVE_LOGS=OFF, see docs/WINDOWS.md)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-1.0}"
+VERSION="${1:-1.1}"
 NAME="SilentHillOrigins-Recomp-Windows-$VERSION"
 OUT="$ROOT/dist/$NAME"
 RT="tools/PS2Recomp/out/rt/ps2xRuntime"
@@ -42,9 +42,15 @@ Este pacote não traz nenhum arquivo do jogo.
 Requisitos: Windows 10/11 64 bits, processador com SSE4.2 e placa de vídeo com Vulkan
 (driver atualizado da NVIDIA, AMD ou Intel).
 
-O save fica em orig\mc0 dentro desta pasta. As opções de vídeo (resolução interna até 4x),
+O save fica em orig\mc0 dentro desta pasta. As opções de vídeo (resolução interna até 6x),
 idioma e controles ficam no launcher; os efeitos modernos (nitidez, oclusão de ambiente, SMAA,
 sombras suaves) vêm desligados e podem ser ligados lá.
+
+Dentro do jogo, a tecla ESC abre o menu: opções de imagem e cheats (todos desligados por padrão;
+não são salvos). "Revelar os mapas" fica gravado se você salvar o jogo depois.
+
+O launcher também está em inglês: o seletor de idioma fica na página inicial.
+The launcher is also in English: the language selector is on the first page.
 
 Se algo der errado, o log da última execução fica em ps2recomp\logs\runner.log
 (também aparece na página Jogar do launcher).
