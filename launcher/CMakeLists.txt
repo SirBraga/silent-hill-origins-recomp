@@ -38,7 +38,7 @@ add_library(imgui_lib STATIC
 target_include_directories(imgui_lib PUBLIC ${imgui_SOURCE_DIR} ${rlimgui_SOURCE_DIR})
 target_link_libraries(imgui_lib PUBLIC raylib)
 
-add_executable(sho_launcher src/main.cpp src/launcher.cpp src/cd_overlay.cpp src/i18n.cpp src/ui.cpp)
+add_executable(sho_launcher src/main.cpp src/launcher.cpp src/cd_overlay.cpp src/disc_elf.cpp src/i18n.cpp src/ui.cpp)
 target_link_libraries(sho_launcher PRIVATE imgui_lib)
 
 # Windows: the game's icon on the .exe and, through the GLFW_ICON resource name GLFW looks for, on the window.
@@ -49,5 +49,6 @@ if(WIN32)
 endif()
 
 add_executable(cd_overlay_test EXCLUDE_FROM_ALL tests/cd_overlay_test.cpp src/cd_overlay.cpp)
+add_executable(disc_elf_test EXCLUDE_FROM_ALL tests/disc_elf_test.cpp src/disc_elf.cpp)
 add_executable(i18n_test EXCLUDE_FROM_ALL tests/i18n_test.cpp src/i18n.cpp)
 target_compile_definitions(i18n_test PRIVATE LAUNCHER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src")

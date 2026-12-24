@@ -1,5 +1,6 @@
 #include "launcher.h"
 #include "cd_overlay.h"
+#include "disc_elf.h"
 #include <raylib.h>
 
 #include <algorithm>
@@ -156,7 +157,7 @@ namespace launcher
         s.fullscreen = get(ini, "video", "fullscreen", "0") == "1";
         s.widescreen = get(ini, "video", "widescreen", "1") == "1";
         s.tickRate = std::clamp(toInt(get(ini, "video", "tick_rate", "60"), 60), 30, 60);
-        s.internalScale = std::clamp(toInt(get(ini, "video", "internal_scale", "4"), 4), 1, 4);
+        s.internalScale = std::clamp(toInt(get(ini, "video", "internal_scale", "4"), 4), 1, kMaxInternalScale);
         s.gamma = std::clamp((float)std::atof(get(ini, "video", "gamma", "1.15").c_str()), 0.8f, 1.6f);
         s.aa = std::clamp(toInt(get(ini, "video", "aa", get(ini, "video", "fxaa", "1") != "0" ? "1" : "0"), 1), 0, 2);
         s.sharpenOn = get(ini, "video", "sharpen_on", "0") == "1";
@@ -638,13 +639,7 @@ namespace launcher
         const std::string exe = runnerPath(), elf = (fs::path(root) / "orig" / "SLUS_217.31").string();
         // A release ships without the ELF: it comes from the disc. It is copied next to orig/ so the memory card
         // (orig/mc0, beside the ELF) stays where a development tree keeps it.
-        if (!fs::exists(elf, ec))
-        {
-            const fs::path fromDisc = fs::path(discDir()) / "SLUS_217.31";
-            fs::create_directories(fs::path(elf).parent_path(), ec);
-            if (fs::exists(fromDisc, ec)) fs::copy_file(fromDisc, elf, ec);
-        }
-        if (!fs::exists(elf, ec)) { status = message("ELF não encontrado: %s", {elf}); return false; }
+        if (!updateElfFromDisc(fs::path(discDir()) / "SLUS_217.31", elf)) { status = message("ELF não encontrado: %s", {elf}); return false; }
         const auto env = buildEnv();
 #if defined(_WIN32)
         for (const auto &kv : env) SetEnvironmentVariableA(kv.first.c_str(), kv.second.c_str());

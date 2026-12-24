@@ -357,10 +357,11 @@ namespace ui
             }
             separator();
             rowLabel("Resolução interna", "múltiplo da resolução do PS2");
-            static const char *sc[] = {"1×", "2×", "3×", "4×"};
+            static const char *sc[] = {"1×", "2×", "3×", "4×", "5×", "6×"};
+            static_assert(IM_ARRAYSIZE(sc) == kMaxInternalScale);
             int v = s.internalScale - 1;
-            rightAlign(240);
-            if (segmented("scale", sc, 4, &v, 240)) s.internalScale = v + 1;
+            rightAlign(300);
+            if (segmented("scale", sc, kMaxInternalScale, &v, 300)) s.internalScale = v + 1;
             separator();
             rowLabel("Gama", "acima de 1 clareia as sombras");
             rightAlign(240);

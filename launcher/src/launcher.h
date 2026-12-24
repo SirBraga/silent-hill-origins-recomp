@@ -32,6 +32,8 @@ namespace launcher
         bool enabled = false;
     };
 
+    constexpr int kMaxInternalScale = 6; // 6 x 448 lines covers a 4K screen (2160)
+
     struct Settings
     {
         std::string iso;                  // the game's disc image (.iso)
@@ -40,7 +42,7 @@ namespace launcher
         bool fullscreen = false;
         bool widescreen = true;
         int tickRate = 60;                // frames per second: 30 (the console's) or 60
-        int internalScale = 4;            // 1..4 times the PS2 resolution
+        int internalScale = 4;            // 1..kMaxInternalScale times the PS2 resolution
         Language uiLanguage = Language::Portuguese; // the launcher's own texts
         std::string language = "pt";      // the game: pt (Brazilian Portuguese, the overlay) or en, fr, de, it, es
         float gamma = 1.15f;              // > 1 lifts the dark tones (native renderer)

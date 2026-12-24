@@ -303,7 +303,9 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "renderer did not start\n");
         return 2;
     }
-    std::vector<uint8_t> pixels(size_t(2560) * 2048u * 4u);
+    // Room for the largest internal resolution (8 x 640 by 8 x 512): a smaller buffer silently gets the 1x picture.
+    constexpr uint32_t kMaxWidth = 5120u, kMaxHeight = 4096u;
+    std::vector<uint8_t> pixels(size_t(kMaxWidth) * kMaxHeight * 4u);
     unsigned matched = 0, compared = 0, frame = 0;
     double seconds = 0.0;
     for (unsigned loop = 0; loop < loops; ++loop)
@@ -348,8 +350,8 @@ int main(int argc, char **argv)
                 request.bgcolor = payload[7];
                 request.vsyncTick = payload[8];
                 request.rgba = pixels.data();
-                request.stride = 2560u * 4u;
-                request.maxHeight = 2048u;
+                request.stride = kMaxWidth * 4u;
+                request.maxHeight = kMaxHeight;
                 if (loop == 0 && frame == vramFrame && !vramPath.empty())
                 {
                     std::vector<uint8_t> vram(4u * 1024u * 1024u);
