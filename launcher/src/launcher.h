@@ -32,6 +32,7 @@ namespace launcher
         bool enabled = false;
     };
 
+    constexpr const char *kVersion = "2.0";  // of the release this launcher ships in
     constexpr int kMaxInternalScale = 6; // 6 x 448 lines covers a 4K screen (2160)
 
     struct Settings

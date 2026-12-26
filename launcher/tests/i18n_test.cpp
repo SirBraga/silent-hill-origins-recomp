@@ -111,7 +111,7 @@ int main()
     check(sameArguments, "translations keep the placeholders");
 
     // Same in both languages.
-    const std::set<std::string> neutral = {"Launcher", "MOUSE", "Widescreen 16:9", "Português", "Português (Brasil)", "Français", "Español"};
+    const std::set<std::string> neutral = {"Launcher", "ISO", "recomp/disc", "Widescreen 16:9", "Português", "Português (Brasil)", "Français", "Español"};
     size_t shown = 0, missing = 0;
     for (const char *name : {"ui.cpp", "launcher.cpp"})
     {

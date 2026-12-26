@@ -15,7 +15,7 @@ namespace ui
         std::string logText;
     };
     void loadIcons(const std::string &root);
-    void applyTheme(ImFont *body, ImFont *big, ImFont *title);
+    void applyTheme(ImFont *strong, ImFont *display);
     void draw(launcher::App &app, State &st, float w, float h);
     void onFileDropped(launcher::App &app, State &st, const std::string &path);
 }
