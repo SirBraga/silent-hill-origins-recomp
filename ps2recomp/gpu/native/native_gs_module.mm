@@ -21,6 +21,7 @@
 #define GS_AUTORELEASE
 #endif
 #include "gs_decode.h"
+#include "sprite_texels.h"
 #include "runtime/gs/gs_parallel_api.h"
 #include "third_party/smaa/AreaTex.h"   // SMAA lookup tables (MIT licence, Jimenez et al.)
 #include "third_party/smaa/SearchTex.h"
@@ -66,9 +67,6 @@ struct BusyTimer
     ~BusyTimer() { into.fetch_add(nowNs() - start, std::memory_order_relaxed); }
 };
 
-// A knob read on a hot path: getenv takes a process-wide lock (contended by the other threads), so read it once.
-#define GS_ENV_FLAG(name) ([] { static const bool set = std::getenv(name) != nullptr; return set; }())
-
 namespace
 {
     constexpr uint32_t kVramBytes = 4u * 1024u * 1024u;
@@ -108,6 +106,7 @@ namespace
         uint32_t texSelf;      // the texel is the very pixel being drawn (the batch re-reads its own target in place)
         uint32_t texReplaced;  // the bound texture is a replacement pack texture: full-range alpha, hardware mip level
         uint32_t nativeTexel;  // an unfiltered sprite drawn larger than the game draws it: texels as the game's pixels pick them
+        float boundWidth, boundHeight; // the size of the bound texture (the Vulkan shader reads it from here)
     };
 
     struct ShuffleUniforms
@@ -250,6 +249,11 @@ namespace
             frontend.vram = vram.data();
             frontend.sink = this;
             stats = std::getenv("PS2X_GS_NATIVE_STATS") != nullptr;
+            // PS2X_GS_NATIVE_MESH=0: strips one vertex at a time. PS2X_GS_NATIVE_MESH_VERIFY=1: both ways, compared.
+            if (const char *mesh = std::getenv("PS2X_GS_NATIVE_MESH"); mesh && mesh[0] == '0')
+                frontend.strips = false;
+            if (const char *verify = std::getenv("PS2X_GS_NATIVE_MESH_VERIFY"))
+                frontend.verifyStrips = verify[0] == '1';
             // PS2X_GS_NATIVE_SCALE=<1..8>: internal resolution, as a multiple of the game's own.
             if (const char *wanted = std::getenv("PS2X_GS_NATIVE_SCALE"))
                 scale = uint32_t(std::clamp(std::atoi(wanted), 1, 8));
@@ -270,6 +274,40 @@ namespace
         {
             if (!batchOpen)
                 openBatch();
+            if (batch.plain && chunk && chunkUsed + 3u <= kChunkVertices)
+            {
+                // Tens of thousands of these a frame. The same as below, without going through memory for every value.
+                GpuVertex *out = static_cast<GpuVertex *>(chunk->contents) + chunkUsed;
+                chunkUsed += 3u;
+                batch.vertexCount += 3u;
+                ++drawn;
+                const float offsetX = batch.offsetX, offsetY = batch.offsetY, shift = batch.shift, texelU = batch.texelU, texelV = batch.texelV;
+                const bool fst = batch.fst;
+                float maxX = batch.maxX, maxY = batch.maxY;
+                const uint32_t flat = c.rgba;
+                const bool gouraud = batch.gouraud;
+                const auto emit = [&](GpuVertex &to, const gsn::Vertex &in, uint32_t rgba) {
+                    const float x = float(in.x) * (1.0f / 16.0f) - offsetX, y = float(in.y) * (1.0f / 16.0f) - offsetY;
+                    maxX = std::max(maxX, x);
+                    maxY = std::max(maxY, y);
+                    GpuVertex v;
+                    v.x = x - shift; // sixteenths of a pixel: exact, in one step or two
+                    v.y = y - shift;
+                    v.z = float(int32_t(in.z & 0xFFFFFFu)) * (1.0f / 16777216.0f);
+                    v.rgba = rgba;
+                    v.s = fst ? float(int32_t(in.u)) * texelU : in.s;
+                    v.t = fst ? float(int32_t(in.v)) * texelV : in.t;
+                    v.q = fst ? 1.0f : in.q;
+                    v.fog = float(int32_t(in.fog));
+                    to = v;
+                };
+                emit(out[0], a, gouraud ? a.rgba : flat);
+                emit(out[1], b, gouraud ? b.rgba : flat);
+                emit(out[2], c, flat);
+                batch.maxX = maxX;
+                batch.maxY = maxY;
+                return;
+            }
             if (logging() && batch.logged < 2u && (uint32_t(batch.ctx.frame >> 32) != 0u || (uint32_t(batch.ctx.tex0 >> 20) & 0x3Fu) == 0x1Bu))
             {
                 ++batch.logged;
@@ -292,14 +330,75 @@ namespace
             // pixel lower and to the right than sprites: Silent Hill Origins' letterbox bars, triangles from row 0,
             // left the top rows of the frame showing what was under them (a pink line over the cutscenes).
             // PS2X_GS_NATIVE_TRIANGLE_SHIFT=0: as before.
-            static const bool shiftTriangles = !(std::getenv("PS2X_GS_NATIVE_TRIANGLE_SHIFT") && std::getenv("PS2X_GS_NATIVE_TRIANGLE_SHIFT")[0] == '0');
-            if (shiftTriangles && scaleOf(uint32_t(batch.ctx.frame >> 16) & 0x3Fu) > 1u)
-                for (int i = 0; i < 3; ++i)
-                {
-                    out[i].x -= 0.5f;
-                    out[i].y -= 0.5f;
-                }
+            for (int i = 0; i < 3; ++i)
+            {
+                out[i].x -= batch.shift;
+                out[i].y -= batch.shift;
+            }
             ++drawn;
+        }
+
+        // The plain case of triangle(), a whole strip at a time.
+        bool strip(const uint8_t *vertices, uint32_t count) override
+        {
+#if defined(GS_STRIP_VERTICES)
+            while (count != 0u && !gsn::stripDraws(vertices))
+            {
+                vertices += gsn::kStripVertexBytes;
+                --count;
+            }
+            if (count == 0u)
+                return true;
+            if (!batchOpen)
+                openBatch();
+            if (!batch.plain || !batch.gouraud || batch.fst || !chunk || chunkUsed + 3u * count > kChunkVertices)
+                return false;
+            gsn::StripPlace place{batch.offsetX, batch.offsetY, batch.shift, batch.maxX, batch.maxY};
+            static_assert(sizeof(GpuVertex) == 8u * sizeof(float));
+            const uint32_t triangles = gsn::stripTriangles(vertices, count, place, reinterpret_cast<float *>(static_cast<GpuVertex *>(chunk->contents) + chunkUsed));
+            chunkUsed += 3u * triangles;
+            batch.vertexCount += 3u * triangles;
+            drawn += triangles;
+            batch.maxX = place.maxX;
+            batch.maxY = place.maxY;
+            return true;
+#else
+            (void)vertices;
+            (void)count;
+            return false;
+#endif
+        }
+        bool stripCheck(StripCheck step) override
+        {
+            const auto now = [this] { return StripMade{batch, batchOpen, chunkUsed, drawn}; };
+            const GpuVertex *const vertices = chunk ? static_cast<const GpuVertex *>(chunk->contents) : nullptr;
+            if (step == StripCheck::Before)
+            {
+                stripBefore = now();
+                return true;
+            }
+            if (step == StripCheck::Rewind)
+            {
+                stripMade = now();
+                stripVertices.assign(vertices + stripBefore.chunkUsed, vertices + chunkUsed);
+                batch = stripBefore.batch;
+                batchOpen = stripBefore.batchOpen;
+                chunkUsed = stripBefore.chunkUsed;
+                drawn = stripBefore.drawn;
+                return true;
+            }
+            const auto bits = [](float v) { uint32_t u; std::memcpy(&u, &v, 4); return u; };
+            const Batch &made = stripMade.batch;
+            return batchOpen == stripMade.batchOpen && chunkUsed == stripMade.chunkUsed && drawn == stripMade.drawn
+                && (!batchOpen || (batch.firstVertex == made.firstVertex && batch.vertexCount == made.vertexCount && bits(batch.maxX) == bits(made.maxX) && bits(batch.maxY) == bits(made.maxY)))
+                && (stripVertices.empty() || std::memcmp(stripVertices.data(), vertices + stripBefore.chunkUsed, stripVertices.size() * sizeof(GpuVertex)) == 0);
+        }
+        // PS2X_GS_NATIVE_MESH_VERIFY=1: every 600 scanouts, and at the end.
+        void reportStrips() const
+        {
+            if (frontend.verifyStrips)
+                std::fprintf(stderr, "[native-gs] mesh: verified=%llu vertices=%llu mismatches=%llu\n", (unsigned long long)frontend.stripsVerified, (unsigned long long)frontend.stripVerticesVerified,
+                             (unsigned long long)frontend.stripMismatches);
         }
 
         void sprite(const gsn::Vertex &a, const gsn::Vertex &b) override
@@ -394,6 +493,9 @@ namespace
                     }
                 }
             }
+            const float spriteScale = float(scaleOf(uint32_t(batch.ctx.frame >> 16) & 0x3Fu));
+            const uint32_t spritePsm = uint32_t(batch.ctx.tex0 >> 20) & 0x3Fu;
+            const bool keepTexels = batch.textured && !batch.fineGrain && ((batch.ctx.tex1 >> 5) & 1u) == 0u && (spritePsm == 0x13u || spritePsm == 0x14u);
             if (scaleOf(uint32_t(batch.ctx.frame >> 16) & 0x3Fu) > 1u && second.x > first.x && second.y > first.y)
             {
                 // The GS samples pixels at integer coordinates, so a sprite from x0 to x1 fills the pixels x0..x1-1: the
@@ -425,6 +527,18 @@ namespace
                     first.t += slopeT * (y0 - first.y); second.t += slopeT * (y1 - second.y);
                     first.x = x0; second.x = x1; first.y = y0; second.y = y1;
                 }
+                else if (keepTexels)
+                {
+                    gsn::keepInsideTexels(first.x, second.x, first.s, second.s, float(tw), spriteScale);
+                    gsn::keepInsideTexels(first.y, second.y, first.t, second.t, float(th), spriteScale);
+                }
+            }
+            if (keepTexels && second.x > first.x && second.y > first.y)
+            {
+                const float tw = float(1u << (uint32_t(batch.ctx.tex0 >> 26) & 15u)), th = float(1u << (uint32_t(batch.ctx.tex0 >> 30) & 15u));
+                const float nudgeS = gsn::texelNudge((second.s - first.s) * tw / (second.x - first.x), spriteScale) / tw;
+                const float nudgeT = gsn::texelNudge((second.t - first.t) * th / (second.y - first.y), spriteScale) / th;
+                first.s += nudgeS; second.s += nudgeS; first.t += nudgeT; second.t += nudgeT;
             }
             GpuVertex *out = reserve(6);
             GpuVertex topRight = first, bottomLeft = first;
@@ -907,7 +1021,8 @@ namespace
                 dispfb = displayed.dispfb;
             uint32_t fbp = uint32_t(dispfb) & 0x1FFu, fbw = uint32_t(dispfb >> 9) & 0x3Fu, psm = uint32_t(dispfb >> 15) & 0x1Fu;
             // PS2X_GS_NATIVE_SHOW=<fbp>,<fbw>,<psm> (diagnostic): scan out that target instead of the displayed one.
-            if (const char *show = std::getenv("PS2X_GS_NATIVE_SHOW"))
+            static const char *const show = std::getenv("PS2X_GS_NATIVE_SHOW");
+            if (show)
                 std::sscanf(show, "%u,%u,%u", &fbp, &fbw, &psm);
             const uint32_t dbx = uint32_t(dispfb >> 32) & 0x7FFu, dby = uint32_t(dispfb >> 43) & 0x7FFu;
             const uint32_t magh = uint32_t(display >> 23) & 0xFu;
@@ -1142,6 +1257,8 @@ namespace
             uint64_t texa = 0, fogcol = 0, colclamp = 0, texclut = 0;
             float offsetX = 0.0f, offsetY = 0.0f, texelU = 1.0f, texelV = 1.0f, maxY = 0.0f, maxX = 0.0f;
             bool gouraud = false, fst = false, textured = false, skip = false, depthCopy = false, shuffle = false, selfFetch = false;
+            bool plain = false;     // triangles need nothing but their vertices written: see triangle()
+            float shift = 0.0f;     // see triangle()
             bool fineGrain = false; // film grain kept at screen-pixel size (sprite()): not drawn at the game's pixel size
             uint32_t shuffleSource = 0, shuffleDestination = 0;
             SkipReason skipReason = SkipNone;
@@ -1154,9 +1271,15 @@ namespace
         // background the first time the combination is drawn, the generic pipeline standing in until it is ready.
         bool specializedAvailable = false;
         bool fixedBlend = false; // device->prefersFixedBlend(): see hwBlend()
-        struct Specialized { gpu::PipelineRef state; bool requested = false; };
-        std::unordered_map<uint64_t, Specialized> specialized;
-        std::mutex specializedMutex;
+        struct Specialized { gpu::PipelineRef state; bool requested = false, failed = false; };
+        // Shared with the compilations under way, which may finish after the renderer is gone (closing the game while
+        // it still compiled wrote into the freed map).
+        struct SpecializedSet
+        {
+            std::mutex mutex;
+            std::unordered_map<uint64_t, Specialized> entries;
+        };
+        std::shared_ptr<SpecializedSet> specialized = std::make_shared<SpecializedSet>();
         uint64_t specializedDraws = 0, genericDraws = 0;
         // Fixed-function blending for this draw, when the GPU prefers it (reads of the target need barriers there) and
         // the GS formula maps onto it: ((A - B) * C >> 7) + D is ks * Cs + kd * Cd, where the shader gives |ks| * Cs and
@@ -1224,7 +1347,7 @@ namespace
             }
             return true;
         }
-        gpu::PipelineRef fixedBlendPipeline(const Uniforms &u, uint32_t &passes)
+        gpu::PipelineRef fixedBlendPipeline(const Uniforms &u, uint32_t &passes, bool &pending)
         {
             gpu::BlendDesc blend;
             if (!hwBlend(u, blend))
@@ -1238,8 +1361,9 @@ namespace
                 for (uint32_t value : values)
                     key = key * 11u + std::min(value, 10u);
             {
-                std::lock_guard<std::mutex> lock(specializedMutex);
-                Specialized &entry = specialized[key];
+                std::lock_guard<std::mutex> lock(specialized->mutex);
+                Specialized &entry = specialized->entries[key];
+                pending = !entry.state && !entry.failed;
                 if (entry.state || entry.requested)
                     return entry.state;
                 entry.requested = true;
@@ -1253,10 +1377,11 @@ namespace
             desc.specialized = specializedAvailable;
             desc.constants = values;
             desc.blend = blend;
-            Renderer *self = this;
-            device->pipelineAsync(desc, [self, key](gpu::PipelineRef state) {
-              std::lock_guard<std::mutex> ready(self->specializedMutex);
-              self->specialized[key].state = state;
+            device->pipelineAsync(desc, [set = specialized, key](gpu::PipelineRef state) {
+              std::lock_guard<std::mutex> ready(set->mutex);
+              Specialized &entry = set->entries[key];
+              entry.state = state;
+              entry.failed = !state;
             });
             return nullptr; // the destination-reading shader meanwhile
         }
@@ -1294,8 +1419,8 @@ namespace
                 key = key * 11u + std::min(value, 10u);
             key = key * 17u + (shaderMask ? 16u : channels);
             {
-                std::lock_guard<std::mutex> lock(specializedMutex);
-                Specialized &entry = specialized[key];
+                std::lock_guard<std::mutex> lock(specialized->mutex);
+                Specialized &entry = specialized->entries[key];
                 if (entry.state || entry.requested)
                     return entry.state;
                 entry.requested = true;
@@ -1309,10 +1434,9 @@ namespace
             desc.specialized = true;
             desc.constants = values;
             desc.blend.writeMask = shaderMask ? 0xFu : channels;
-            Renderer *self = this;
-            device->pipelineAsync(desc, [self, key](gpu::PipelineRef state) {
-              std::lock_guard<std::mutex> ready(self->specializedMutex);
-              self->specialized[key].state = state;
+            device->pipelineAsync(desc, [set = specialized, key](gpu::PipelineRef state) {
+              std::lock_guard<std::mutex> ready(set->mutex);
+              set->entries[key].state = state;
             });
             return nullptr;
         }
@@ -1341,6 +1465,17 @@ namespace
         gpu::TextureRef view16Table; // see the texIndexed == 2 path of the shader
         gpu::CommandBufferRef commandBuffer, lastCommitted;
         std::unique_ptr<gpu::RenderEncoder> encoder;
+        // What a strip changes, for stripCheck().
+        struct StripMade
+        {
+            Batch batch;
+            bool batchOpen = false;
+            uint32_t chunkUsed = 0;
+            uint64_t drawn = 0;
+        };
+        StripMade stripBefore, stripMade;
+        uint64_t stripScanouts = 0; // frameIndex also advances at display flips, which can skip every multiple of 600
+        std::vector<GpuVertex> stripVertices;
         gpu::BufferRef chunk;
         uint32_t chunkUsed = 0;
         std::vector<gpu::BufferRef> chunkPool;
@@ -1681,6 +1816,9 @@ namespace
                         batch.skip = true, batch.skipReason = SkipAliasedTarget;
                 }
             }
+            static const bool shiftTriangles = !(std::getenv("PS2X_GS_NATIVE_TRIANGLE_SHIFT") && std::getenv("PS2X_GS_NATIVE_TRIANGLE_SHIFT")[0] == '0');
+            batch.shift = shiftTriangles && scaleOf(fbw) > 1u ? 0.5f : 0.0f;
+            batch.plain = !batch.skip && !logging();
             batch.firstVertex = chunkUsed;
             batchOpen = true;
         }
@@ -1734,6 +1872,8 @@ namespace
         void noteScanout()
         {
             ++frameIndex;
+            if (++stripScanouts % 600u == 0u)
+                reportStrips();
             if (logging())
                 std::fprintf(stderr, "[scanout] %llu\n", (unsigned long long)scanouts);
             batchIndexInScanout = 0;
@@ -1887,9 +2027,9 @@ namespace
         // Brings the pages a host transfer wrote since the last use from the CPU copy of VRAM into the texture.
         void refreshTarget(Target &target, uint32_t psm)
         {
-            BusyTimer timed(g_refreshNs);
             if (target.stale.none())
                 return;
+            BusyTimer timed(g_refreshNs); // from here on: reading the clock twice for every draw cost more than the test
             g_refreshes.fetch_add(1, std::memory_order_relaxed);
             ++target.changesSincePresent;
             const bool narrow = psm == 2u || psm == 0xAu; // 16-bit pages hold 64x64 pixels
@@ -1935,10 +2075,30 @@ namespace
                     static thread_local std::vector<uint32_t> scratch;
                     scratch.resize(size_t(stride) * rows);
                     uint32_t *out = scratch.data();
-                    for (uint32_t y = 0; y < rows; ++y)
-                        for (uint32_t x = 0; x < stride; ++x)
-                            out[size_t(y) * stride + x] = (y % scale) != 0u ? out[size_t(y - 1u) * stride + x] : (x % scale) != 0u ? out[size_t(y) * stride + x - 1u]
-                                : expand(layout.read(vram.data(), target.fbp * 32u, target.fbw, x0 + x / scale, y0 + y / scale), psm, 0x80u, 0x80u, false);
+                    // One address for the page and the table for the pixels in it, and one read per pixel of the game.
+                    const uint32_t *const offsets = layout.cell(x0, y0);
+                    const uint32_t base = layout.bitAddress(target.fbp * 32u, target.fbw, x0, y0) - offsets[0];
+                    const auto decode = [&](auto pixel) {
+                        for (uint32_t y = 0; y < pageHeight; ++y)
+                        {
+                            uint32_t *const row = out + size_t(y) * scale * stride;
+                            for (uint32_t x = 0; x < 64u; ++x)
+                            {
+                                std::memcpy(&pixel, vram.data() + (((base + offsets[y * 64u + x]) & 0x1FFFFFFu) >> 3), sizeof(pixel));
+                                const uint32_t colour = expand(pixel, psm, 0x80u, 0x80u, false);
+                                if (scale == 1u)
+                                    row[x] = colour;
+                                else
+                                    std::fill_n(row + size_t(x) * scale, scale, colour);
+                            }
+                            for (uint32_t copy = 1; copy < scale; ++copy)
+                                std::memcpy(row + size_t(copy) * stride, row, size_t(stride) * 4u);
+                        }
+                    };
+                    if (narrow)
+                        decode(uint16_t{});
+                    else
+                        decode(uint32_t{}); // 24-bit pixels too: expand() drops the byte above them
                     std::memcpy(pixels, out, pageBytes);
                 }
                 else
@@ -2251,7 +2411,6 @@ namespace
         // The texture TEX0 names, decoded from the CPU copy of VRAM into RGBA (palette applied).
         gpu::TextureRef texture(const gsn::Context &ctx, uint64_t texa)
         {
-            BusyTimer timed(g_textureNs);
             const uint64_t tex0 = ctx.tex0;
             // Mip levels live at their own addresses (MIPTBP1/2), each half the size of the one above.
             struct Level { uint32_t tbp, tbw, width, height; };
@@ -2284,6 +2443,7 @@ namespace
             // through the per-block user lists, so this test costs nothing per lookup.
             if (entry.texture && entry.valid && !entry.drawnOver)
                 return entry.texture;
+            BusyTimer timed(g_textureNs); // what is not already decoded
             if (entry.drawnOver || !entry.registered)
             {
                 // What a target drew over this texture's memory has to come back to VRAM first.
@@ -2418,6 +2578,7 @@ namespace
             const uint32_t indexMask = psm == 0x13u || psm == 0x1Bu ? 0xFFu : 0x0Fu;
             std::vector<uint32_t> pixels[7];
             uint64_t hash = 0xcbf29ce484222325ull;
+            uint32_t alphaLow = 255u, alphaHigh = 0u;
             for (uint32_t level = 0; level < levelCount; ++level)
             {
                 const Level &from = levels[level];
@@ -2433,6 +2594,8 @@ namespace
                         if (wantIndices)
                             indices[level][size_t(y) * from.width + x] = uint8_t(value & indexMask);
                         hash = (hash ^ pixel) * 0x100000001b3ull;
+                        alphaLow = std::min(alphaLow, pixel >> 24);
+                        alphaHigh = std::max(alphaHigh, pixel >> 24);
                     }
             }
             ++decodes;
@@ -2477,6 +2640,8 @@ namespace
                 d.height = height;
                 d.levels = levelCount;
                 entry.texture = device->newTexture(d);
+                entry.texture->alphaLow = uint8_t(alphaLow);
+                entry.texture->alphaHigh = uint8_t(alphaHigh);
                 for (uint32_t level = 0; level < levelCount; ++level)
                     device->replaceRegion(entry.texture, level, 0, 0, levels[level].width, levels[level].height, pixels[level].data(), levels[level].width * 4u);
                 entry.hash = hash;
@@ -2673,9 +2838,15 @@ namespace
             if (x1 <= x0 || y1 <= y0)
                 return;
             const uint64_t rect = uint64_t(x0) | (uint64_t(y0) << 12) | (uint64_t(x1) << 24) | (uint64_t(y1) << 36);
-            if (rect == target.markedRect)
+            // Inside the rectangle already covered (meshes walk over the same part of the frame draw after draw): every
+            // block is set in both maps, or markedRect would have been reset with them.
+            const uint64_t marked = target.markedRect;
+            const uint32_t mx0 = uint32_t(marked) & 0xFFFu, my0 = uint32_t(marked >> 12) & 0xFFFu, mx1 = uint32_t(marked >> 24) & 0xFFFu, my1 = uint32_t(marked >> 36) & 0xFFFu;
+            if (marked != ~0ull && x0 >= mx0 && y0 >= my0 && x1 <= mx1 && y1 <= my1)
                 return;
-            target.markedRect = rect;
+            // The larger of the two is the one worth remembering.
+            if (marked == ~0ull || uint64_t(x1 - x0) * (y1 - y0) >= uint64_t(mx1 - mx0) * (my1 - my0))
+                target.markedRect = rect;
             const gsn::Swizzle &layout = gsn::Swizzle::of(target.psm);
             for (uint32_t y = y0 & ~7u; y < y1; y += 8u)
                 for (uint32_t x = x0 & ~7u; x < x1; x += 8u)
@@ -3565,6 +3736,9 @@ namespace
                 u.texBox = 1u;
             encoder->setFragmentTexture(indexPalette ? indexPalette : fallbackTexture, 1);
 
+            const gpu::TextureRef &bound = batch.textured ? source : fallbackTexture;
+            u.boundWidth = float(bound->width);
+            u.boundHeight = float(bound->height);
             if (batch.textured)
             {
                 const bool linear = ((ctx.tex1 >> 5) & 1u) != 0u || u.texReplaced != 0u;
@@ -3589,12 +3763,13 @@ namespace
                 const bool opaque = opaquePipeline && !noOpaque && u.abe == 0u && writeMode == 0u && u.texSelf == 0u &&
                                     (u.fbmask == 0u || (specializedAvailable && byteWriteMask(u.fbmask) != 0xFFu));
                 uint32_t passes = 1;
-                gpu::PipelineRef wanted = !opaque && fixedBlend ? fixedBlendPipeline(u, passes) : nullptr;
+                bool pending = false; // its fixed-blend pipeline is being compiled
+                gpu::PipelineRef wanted = !opaque && fixedBlend ? fixedBlendPipeline(u, passes, pending) : nullptr;
                 if (!wanted)
                     passes = 1;
                 if (wanted)
                     ++fixedBlendDraws;
-                else
+                else if (!pending) // compiling a second one, soon useless, would only delay the first
                     wanted = specializedPipeline(u, opaque);
                 if (wanted)
                     ++specializedDraws;
@@ -3636,8 +3811,17 @@ namespace
             // What a failed alpha test still writes: 1 the frame buffer, 2 the depth buffer, 3 colour without alpha.
             const uint32_t failWrite = afail == 1u ? 0u : afail == 2u ? 1u : 2u;
             const bool failDepth = afail == 2u && !zmask;
-            if (!alphaTest)
+            // Failing pixels that only leave the depth buffer alone, in a draw that does not write it anyway (fire and
+            // smoke in Silent Hill Origins' burning house): the test decides nothing, and one draw does for two.
+            const bool testDecides = alphaTest && !(afail == 1u && zmask);
+            const AlphaOutcome outcome = testDecides ? alphaOutcome(u, source, targetSource || view16Batch || indexPalette, static_cast<const GpuVertex *>(chunk->contents) + batch.firstVertex, batch.vertexCount) : AlphaOutcome::Mixed;
+            if (!testDecides || outcome == AlphaOutcome::AllPass)
                 draw(0u, 0u, !zmask);
+            else if (outcome == AlphaOutcome::AllFail)
+            {
+                if (afail != 0u)
+                    draw(0u, failWrite, failDepth);
+            }
             else if (u.atst == 0u)
             {
                 if (afail != 0u)
@@ -3651,6 +3835,42 @@ namespace
             }
         }
         gpu::BufferRef boundChunk;
+
+        // What the alpha test does to a whole draw, when the alpha of its texture and vertices already tells. A test that
+        // splits the pixels takes two draws over the same area (those that pass, then those that fail); knowing that they
+        // all go one way leaves one, with nothing to discard. The bounds are a step wider than the values, against the
+        // rounding of the interpolators and of the texture filter.
+        enum class AlphaOutcome { Mixed, AllPass, AllFail };
+        static AlphaOutcome alphaOutcome(const Uniforms &u, const gpu::TextureRef &source, bool drawnSource, const GpuVertex *vertices, uint32_t count)
+        {
+            int32_t low = 255, high = 0;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                const int32_t a = int32_t(vertices[i].rgba >> 24);
+                low = std::min(low, a);
+                high = std::max(high, a);
+            }
+            low = std::max(low - 1, 0);
+            high = std::min(high + 1, 255);
+            if (u.tme != 0u && u.tcc != 0u)
+            {
+                if (drawnSource || !source || u.texReplaced != 0u || u.texSelf != 0u)
+                    return AlphaOutcome::Mixed;
+                const int32_t t0 = std::max(int32_t(source->alphaLow) - 1, 0), t1 = std::min(int32_t(source->alphaHigh) + 1, 255);
+                if (u.tfx == 0u) { low = std::min(t0 * low / 128, 255); high = std::min(t1 * high / 128, 255); }
+                else if (u.tfx == 2u) { low = std::min(t0 + low, 255); high = std::min(t1 + high, 255); }
+                else { low = t0; high = t1; }
+            }
+            const int32_t r = int32_t(u.aref);
+            switch (u.atst)
+            {
+            case 2u: return high < r ? AlphaOutcome::AllPass : low >= r ? AlphaOutcome::AllFail : AlphaOutcome::Mixed;
+            case 3u: return high <= r ? AlphaOutcome::AllPass : low > r ? AlphaOutcome::AllFail : AlphaOutcome::Mixed;
+            case 5u: return low >= r ? AlphaOutcome::AllPass : high < r ? AlphaOutcome::AllFail : AlphaOutcome::Mixed;
+            case 6u: return low > r ? AlphaOutcome::AllPass : high <= r ? AlphaOutcome::AllFail : AlphaOutcome::Mixed;
+            default: return AlphaOutcome::Mixed;
+            }
+        }
     };
 
     Renderer &renderer(void *handle) { return *static_cast<Renderer *>(handle); }
@@ -3779,6 +3999,7 @@ namespace
         GS_AUTORELEASE
         {
             renderer(handle).flush(true);
+            renderer(handle).reportStrips();
             delete &renderer(handle);
         }
     }

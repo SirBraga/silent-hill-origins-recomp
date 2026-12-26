@@ -624,6 +624,27 @@ namespace ps2_stubs
         setReturnS32(ctx, 1);
     }
 
+    // PS2X_PAD_LIVE=<file>: "<buttons, hex> <lx> <ly>" in the file is held on the pad while it says so, to drive a
+    // hidden test run from outside (diagnostics; off by default).
+    static void applyLivePad(uint8_t *data)
+    {
+        static const char *const path = std::getenv("PS2X_PAD_LIVE");
+        if (!path)
+            return;
+        if (std::FILE *file = std::fopen(path, "r"))
+        {
+            unsigned buttons = 0u, lx = 128u, ly = 128u;
+            if (std::fscanf(file, "%x %u %u", &buttons, &lx, &ly) == 3)
+            {
+                data[2] &= static_cast<uint8_t>(~buttons);
+                data[3] &= static_cast<uint8_t>(~(buttons >> 8));
+                data[6] = static_cast<uint8_t>(lx);
+                data[7] = static_cast<uint8_t>(ly);
+            }
+            std::fclose(file);
+        }
+    }
+
     void scePadRead(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const int port = static_cast<int>(getRegU32(ctx, 4));
@@ -643,6 +664,8 @@ namespace ps2_stubs
             return;
         }
 
+        if (port == 0)
+            applyLivePad(data);
         PS2_IF_AGRESSIVE_LOGS({
             if (g_padReadLogCount < 48)
             {

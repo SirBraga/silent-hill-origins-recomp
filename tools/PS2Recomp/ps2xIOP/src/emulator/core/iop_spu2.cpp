@@ -30,13 +30,15 @@ namespace ps2x::iop::detail
             const unsigned long n = env ? std::strtoul(env, nullptr, 10) : 0ul;
             return n > 1ul ? static_cast<unsigned>(n) : 400u;
         }();
+        uint64_t g_spuSample = 0; // 48 kHz samples produced so far, the time of each traced event
 #define SPU_LOG(...)                                   \
     do                                                 \
     {                                                  \
         if (spuTrace() && g_spuLogBudget)              \
         {                                              \
             --g_spuLogBudget;                          \
-            std::fprintf(stderr, "[spu2] " __VA_ARGS__); \
+            std::fprintf(stderr, "[spu2] @%llu ", static_cast<unsigned long long>(g_spuSample)); \
+            std::fprintf(stderr, __VA_ARGS__);         \
         }                                              \
     } while (0)
         // Per-core register offsets (core 1 = +0x400).
@@ -663,6 +665,7 @@ namespace ps2x::iop::detail
                     stepVoice(core, vi);
             }
             stepOutputAreas();
+            ++g_spuSample;
             if (mixing)
             {
                 m_out[m_outFrames * 2u] = clamp16(outL);

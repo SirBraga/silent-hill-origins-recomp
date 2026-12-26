@@ -13,7 +13,8 @@
 
 // Function: sub_00126B2C
 // Address: 0x126b2c - 0x126b34
-void sub_00126B2C_0x126b2c(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {
+void sub_00126B2C_0x126b2c(uint8_t* __restrict rdram, R5900Context* __restrict ctx, PS2Runtime *runtime) {
+    PS2X_EE_FRAME;
 #ifdef PS2_FUNCTION_LOG_TRACKER
     PS_LOG_ENTRY("sub_00126B2C_0x126b2c");
 #endif
@@ -23,14 +24,14 @@ void sub_00126B2C_0x126b2c(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtim
         default: break;
     }
 
-    ctx->pc = 0x126b2cu;
+    PS2X_PC(0x126b2cu);
 
     // 0x126b2c: 0x24020004  addiu       $v0, $zero, 0x4
-    ctx->pc = 0x126b2cu;
+    PS2X_PC(0x126b2cu);
     SET_GPR_S32(ctx, 2, (int32_t)ADD32(GPR_U32(ctx, 0), 4));
 label_126b30:
     // 0x126b30: 0xae020f58  sw          $v0, 0xF58($s0)
-    ctx->pc = 0x126b30u;
+    PS2X_PC(0x126b30u);
     WRITE32(ADD32(GPR_U32(ctx, 16), 3928), GPR_U32(ctx, 2));
-    ctx->pc = 0x126b34u;
+    PS2X_PC_SYNC(0x126b34u);
 }

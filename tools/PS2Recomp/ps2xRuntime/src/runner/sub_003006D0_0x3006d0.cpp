@@ -13,18 +13,19 @@
 
 // Function: sub_003006D0
 // Address: 0x3006d0 - 0x3006d8
-void sub_003006D0_0x3006d0(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {
+void sub_003006D0_0x3006d0(uint8_t* __restrict rdram, R5900Context* __restrict ctx, PS2Runtime *runtime) {
+    PS2X_EE_FRAME;
 #ifdef PS2_FUNCTION_LOG_TRACKER
     PS_LOG_ENTRY("sub_003006D0_0x3006d0");
 #endif
 
-    ctx->pc = 0x3006d0u;
+    PS2X_PC(0x3006d0u);
 
     // 0x3006d0: 0x80c0180  j           func_300600
-    ctx->pc = 0x3006D0u;
-    ctx->pc = 0x300600u;
+    PS2X_PC(0x3006D0u);
+    PS2X_PC_SYNC(0x300600u);
     if (!runtime->dispatchGuestBranch(rdram, ctx, 0x300600u, 0x3006D0u, 0x0u, PS2Runtime::GuestBranchKind::DirectJump, "J")) {
         return;
     }
-    ctx->pc = 0x3006D8u;
+    PS2X_PC_SYNC(0x3006D8u);
 }

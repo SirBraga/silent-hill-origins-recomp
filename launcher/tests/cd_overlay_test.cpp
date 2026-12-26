@@ -57,6 +57,21 @@ namespace
         b.insert(b.end(), payload.begin(), payload.end());
         write(p, b);
     }
+
+    // Two files, both 77 bytes unpacked: hash 22 as above and the menu textures, at entry 2 and offset 1500.
+    void writeMenuOverlay(const fs::path &p)
+    {
+        Bytes b{'P', 'S', '2', 'X', 'O', 'V', 'L', '1'};
+        append(b, uint32_t(4));
+        const uint64_t data = 12 + 4 * 20;
+        append(b, uint64_t(kBase + 0x14 + 32)); append(b, uint32_t(16)); append(b, data);
+        append(b, uint64_t(kBase + 1500)); append(b, uint32_t(4)); append(b, data + 16);
+        append(b, uint64_t(kBase + 0x14 + 16)); append(b, uint32_t(16)); append(b, data + 20);
+        append(b, uint64_t(kBase + 1000)); append(b, uint32_t(4)); append(b, data + 36);
+        append(b, Entry{0x2fe3, 1500, 4, 77}); b.insert(b.end(), {'m', 'e', 'n', 'u'});
+        append(b, Entry{22, 1000, 4, 77}); b.insert(b.end(), {'t', 'e', 'x', 't'});
+        write(p, b);
+    }
 }
 
 int main()
@@ -92,6 +107,23 @@ int main()
     check(launcher::fitOverlay(overlay, dir, out) == launcher::OverlayFit::Incompatible, "slot too small is refused");
     writeDisc(dir, {{11, 500, 9, 9}});
     check(launcher::fitOverlay(overlay, dir, out) == launcher::OverlayFit::Incompatible, "missing file is refused");
+
+    writeMenuOverlay(overlay);
+    writeDisc(dir, {{11, 500, 9, 9}, {22, 1000, 9, 9}, {0x2fe3, 1500, 9, 77}});
+    check(launcher::fitOverlay(overlay, dir, out) == launcher::OverlayFit::Original, "original menu is translated");
+    writeDisc(dir, {{11, 500, 9, 9}, {22, 1000, 9, 9}, {0x2fe3, 1500, 9, 200}});
+    check(launcher::fitOverlay(overlay, dir, out) == launcher::OverlayFit::Rebased, "disc with its own menu is adapted");
+    const Bytes m = read(out);
+    uint32_t count = 0;
+    uint64_t at = 0, from = 0;
+    if (m.size() == 12 + 80 + 40)
+    {
+        std::memcpy(&count, m.data() + 8, 4);
+        std::memcpy(&at, m.data() + 32, 8);
+        std::memcpy(&from, m.data() + 44, 8);
+    }
+    check(count == 2 && at == kBase + 1000 && from + 4 == m.size() && std::string(m.end() - 4, m.end()) == "text", "its menu stays and the text is translated");
+
     write(overlay, {'x'});
     check(launcher::fitOverlay(overlay, dir, out) == launcher::OverlayFit::Incompatible, "damaged overlay is refused");
 

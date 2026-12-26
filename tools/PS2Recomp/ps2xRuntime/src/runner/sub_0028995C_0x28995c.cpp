@@ -13,7 +13,8 @@
 
 // Function: sub_0028995C
 // Address: 0x28995c - 0x28996c
-void sub_0028995C_0x28995c(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {
+void sub_0028995C_0x28995c(uint8_t* __restrict rdram, R5900Context* __restrict ctx, PS2Runtime *runtime) {
+    PS2X_EE_FRAME;
 #ifdef PS2_FUNCTION_LOG_TRACKER
     PS_LOG_ENTRY("sub_0028995C_0x28995c");
 #endif
@@ -23,37 +24,33 @@ void sub_0028995C_0x28995c(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtim
         default: break;
     }
 
-    ctx->pc = 0x28995cu;
+    PS2X_PC(0x28995cu);
 
     // 0x28995c: 0xc0a432a  jal         func_290CA8
-    ctx->pc = 0x28995Cu;
+    PS2X_PC(0x28995Cu);
     SET_GPR_U32(ctx, 31, 0x289964u);
-    ctx->pc = 0x289960u;
-    ctx->in_delay_slot = true;
-    ctx->branch_pc = 0x28995Cu;
+    PS2X_DELAY_BEGIN(0x289960u, 0x28995Cu);
     // 0x289960: 0xe0202d  daddu       $a0, $a3, $zero (Delay Slot)
     SET_GPR_U64(ctx, 4, (uint64_t)GPR_U64(ctx, 7) + (uint64_t)GPR_U64(ctx, 0));
-    ctx->in_delay_slot = false;
-    ctx->pc = 0x290CA8u;
+    PS2X_DELAY_END();
+    PS2X_PC_SYNC(0x290CA8u);
     if (!ps2xDirectCall(runtime, rdram, ctx, 0x290CA8u, 0x28995Cu, 0x289964u)) {
         return;
     }
-    ctx->pc = 0x289964u;
+    PS2X_PC(0x289964u);
 label_289964:
     // 0x289964: 0x10000003  b           . + 4 + (0x3 << 2)
-    ctx->pc = 0x289964u;
+    PS2X_PC(0x289964u);
     {
         const bool branch_taken_0x289964 = (GPR_U64(ctx, 0) == GPR_U64(ctx, 0));
-        ctx->pc = 0x289968u;
-        ctx->in_delay_slot = true;
-        ctx->branch_pc = 0x289964u;
+        PS2X_DELAY_BEGIN(0x289968u, 0x289964u);
         // 0x289968: 0xdfbf0000  ld          $ra, 0x0($sp) (Delay Slot)
         SET_GPR_U64(ctx, 31, READ64(ADD32(GPR_U32(ctx, 29), 0)));
-        ctx->in_delay_slot = false;
+        PS2X_DELAY_END();
         if (branch_taken_0x289964) {
-            ctx->pc = 0x289974u;
+            PS2X_PC_SYNC(0x289974u);
             return;
         }
     }
-    ctx->pc = 0x28996Cu;
+    PS2X_PC_SYNC(0x28996Cu);
 }

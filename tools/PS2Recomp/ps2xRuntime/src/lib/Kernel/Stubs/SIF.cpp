@@ -1,5 +1,6 @@
 #include "Common.h"
 #include "SIF.h"
+#include "../EeHitchLog.h"
 #include "../Syscalls/RPC.h"
 #include "../../ps2_iop_transport.h"
 #include "runtime/ps2_address.h"
@@ -237,6 +238,7 @@ namespace ps2_stubs
     {
         if (!rdram || !runtime || !packet || packetSize < 16u || packetSize > 112u)
             return false;
+        ps2x_hitch::sifTaken();
 
         SifCmdHandler registered{};
         bool hasHandler = false;
@@ -253,7 +255,8 @@ namespace ps2_stubs
         static uint32_t shoSifCid4TraceCount = 0u;
         uint32_t *traceCount = commandId == 1u ? &shoSifCid1TraceCount : &shoSifCid4TraceCount;
         const uint32_t traceLimit = commandId == 1u ? 64u : 32u;
-        const bool traceSif = std::getenv("SHO_DIAG_CALLBACK") != nullptr &&
+        static const bool traceCallback = std::getenv("SHO_DIAG_CALLBACK") != nullptr; // once: getenv is slow on Windows
+        const bool traceSif = traceCallback &&
                               (commandId == 1u || commandId == 4u) && *traceCount < traceLimit;
         if (traceSif)
         {

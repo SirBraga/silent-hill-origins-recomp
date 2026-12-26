@@ -13,7 +13,8 @@
 
 // Function: sub_001F9438
 // Address: 0x1f9438 - 0x1f9450
-void sub_001F9438_0x1f9438(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {
+void sub_001F9438_0x1f9438(uint8_t* __restrict rdram, R5900Context* __restrict ctx, PS2Runtime *runtime) {
+    PS2X_EE_FRAME;
 #ifdef PS2_FUNCTION_LOG_TRACKER
     PS_LOG_ENTRY("sub_001F9438_0x1f9438");
 #endif
@@ -28,32 +29,32 @@ void sub_001F9438_0x1f9438(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtim
         default: break;
     }
 
-    ctx->pc = 0x1f9438u;
+    PS2X_PC(0x1f9438u);
 
 label_1f9438:
     // 0x1f9438: 0x3c02005c  lui         $v0, 0x5C
-    ctx->pc = 0x1f9438u;
+    PS2X_PC(0x1f9438u);
     SET_GPR_S32(ctx, 2, (int32_t)((uint32_t)92 << 16));
 label_1f943c:
     // 0x1f943c: 0x27bdfff0  addiu       $sp, $sp, -0x10
-    ctx->pc = 0x1f943cu;
+    PS2X_PC(0x1f943cu);
     SET_GPR_S32(ctx, 29, (int32_t)ADD32(GPR_U32(ctx, 29), 4294967280));
 label_1f9440:
     // 0x1f9440: 0x8c43f248  lw          $v1, -0xDB8($v0)
-    ctx->pc = 0x1f9440u;
+    PS2X_PC(0x1f9440u);
     SET_GPR_S32(ctx, 3, (int32_t)READ32(ADD32(GPR_U32(ctx, 2), 4294963784)));
 label_1f9444:
     // 0x1f9444: 0xffbf0000  sd          $ra, 0x0($sp)
-    ctx->pc = 0x1f9444u;
+    PS2X_PC_SYNC(0x1f9444u);
     WRITE64(ADD32(GPR_U32(ctx, 29), 0), GPR_U64(ctx, 31));
 label_1f9448:
     // 0x1f9448: 0x60f809  jalr        $v1
 label_1f944c:
     if (ctx->pc == 0x1F944Cu) {
-        ctx->pc = 0x1F9450u;
+        PS2X_PC_SYNC(0x1F9450u);
         goto label_fallthrough_0x1f9448;
     }
-    ctx->pc = 0x1F9448u;
+    PS2X_PC(0x1F9448u);
     {
         const uint32_t jumpTarget = GPR_U32(ctx, 3);
         SET_GPR_U32(ctx, 31, 0x1F9450u);
@@ -63,5 +64,5 @@ label_1f944c:
         }
     }
 label_fallthrough_0x1f9448:
-    ctx->pc = 0x1F9450u;
+    PS2X_PC_SYNC(0x1F9450u);
 }

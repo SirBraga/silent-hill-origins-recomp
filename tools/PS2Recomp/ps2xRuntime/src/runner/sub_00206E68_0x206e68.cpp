@@ -13,7 +13,8 @@
 
 // Function: sub_00206E68
 // Address: 0x206e68 - 0x206ea8
-void sub_00206E68_0x206e68(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {
+void sub_00206E68_0x206e68(uint8_t* __restrict rdram, R5900Context* __restrict ctx, PS2Runtime *runtime) {
+    PS2X_EE_FRAME;
 #ifdef PS2_FUNCTION_LOG_TRACKER
     PS_LOG_ENTRY("sub_00206E68_0x206e68");
 #endif
@@ -38,40 +39,40 @@ void sub_00206E68_0x206e68(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtim
         default: break;
     }
 
-    ctx->pc = 0x206e68u;
+    PS2X_PC(0x206e68u);
 
 label_206e68:
     // 0x206e68: 0x27bdfff0  addiu       $sp, $sp, -0x10
-    ctx->pc = 0x206e68u;
+    PS2X_PC(0x206e68u);
     SET_GPR_S32(ctx, 29, (int32_t)ADD32(GPR_U32(ctx, 29), 4294967280));
 label_206e6c:
     // 0x206e6c: 0xc41021  addu        $v0, $a2, $a0
-    ctx->pc = 0x206e6cu;
+    PS2X_PC(0x206e6cu);
     SET_GPR_S32(ctx, 2, (int32_t)ADD32(GPR_U32(ctx, 6), GPR_U32(ctx, 4)));
 label_206e70:
     // 0x206e70: 0xffbf0000  sd          $ra, 0x0($sp)
-    ctx->pc = 0x206e70u;
+    PS2X_PC(0x206e70u);
     WRITE64(ADD32(GPR_U32(ctx, 29), 0), GPR_U64(ctx, 31));
 label_206e74:
     // 0x206e74: 0x3c030073  lui         $v1, 0x73
-    ctx->pc = 0x206e74u;
+    PS2X_PC(0x206e74u);
     SET_GPR_S32(ctx, 3, (int32_t)((uint32_t)115 << 16));
 label_206e78:
     // 0x206e78: 0xa040ffff  sb          $zero, -0x1($v0)
-    ctx->pc = 0x206e78u;
+    PS2X_PC(0x206e78u);
     WRITE8(ADD32(GPR_U32(ctx, 2), 4294967295), (uint8_t)GPR_U32(ctx, 0));
 label_206e7c:
     // 0x206e7c: 0x8c621098  lw          $v0, 0x1098($v1)
-    ctx->pc = 0x206e7cu;
+    PS2X_PC_SYNC(0x206e7cu);
     SET_GPR_S32(ctx, 2, (int32_t)READ32(ADD32(GPR_U32(ctx, 3), 4248)));
 label_206e80:
     // 0x206e80: 0x40f809  jalr        $v0
 label_206e84:
     if (ctx->pc == 0x206E84u) {
-        ctx->pc = 0x206E88u;
+        PS2X_PC_SYNC(0x206E88u);
         goto label_206e88;
     }
-    ctx->pc = 0x206E80u;
+    PS2X_PC(0x206E80u);
     {
         const uint32_t jumpTarget = GPR_U32(ctx, 2);
         SET_GPR_U32(ctx, 31, 0x206E88u);
@@ -80,33 +81,29 @@ label_206e84:
             return;
         }
     }
-    ctx->pc = 0x206E88u;
+    PS2X_PC(0x206E88u);
 label_206e88:
     // 0x206e88: 0xdfbf0000  ld          $ra, 0x0($sp)
-    ctx->pc = 0x206e88u;
+    PS2X_PC_SYNC(0x206e88u);
     SET_GPR_U64(ctx, 31, READ64(ADD32(GPR_U32(ctx, 29), 0)));
 label_206e8c:
     // 0x206e8c: 0x3e00008  jr          $ra
 label_206e90:
     if (ctx->pc == 0x206E90u) {
-        ctx->pc = 0x206E90u;
-        ctx->in_delay_slot = true;
-        ctx->branch_pc = 0x206E8Cu;
+        PS2X_DELAY_BEGIN(0x206E90u, 0x206E8Cu);
         // 0x206e90: 0x27bd0010  addiu       $sp, $sp, 0x10 (Delay Slot)
         SET_GPR_S32(ctx, 29, (int32_t)ADD32(GPR_U32(ctx, 29), 16));
-        ctx->in_delay_slot = false;
-        ctx->pc = 0x206E94u;
+        PS2X_DELAY_END();
+        PS2X_PC_SYNC(0x206E94u);
         goto label_206e94;
     }
-    ctx->pc = 0x206E8Cu;
+    PS2X_PC(0x206E8Cu);
     {
         const uint32_t jumpTarget = GPR_U32(ctx, 31);
-        ctx->pc = 0x206E90u;
-        ctx->in_delay_slot = true;
-        ctx->branch_pc = 0x206E8Cu;
+        PS2X_DELAY_BEGIN(0x206E90u, 0x206E8Cu);
         // 0x206e90: 0x27bd0010  addiu       $sp, $sp, 0x10 (Delay Slot)
         SET_GPR_S32(ctx, 29, (int32_t)ADD32(GPR_U32(ctx, 29), 16));
-        ctx->in_delay_slot = false;
+        PS2X_DELAY_END();
         ctx->pc = jumpTarget;
         #if defined(PS2X_STRICT_RETURN_DIAGNOSTICS) && PS2X_STRICT_RETURN_DIAGNOSTICS
         (void)runtime->dispatchGuestBranch(rdram, ctx, jumpTarget, 0x206E8Cu, 0u, PS2Runtime::GuestBranchKind::Return, "JR $ra");
@@ -116,26 +113,26 @@ label_206e90:
         return;
         #endif
     }
-    ctx->pc = 0x206E94u;
+    PS2X_PC(0x206E94u);
 label_206e94:
     // 0x206e94: 0x0  nop
-    ctx->pc = 0x206e94u;
+    PS2X_PC(0x206e94u);
     // NOP
 label_206e98:
     // 0x206e98: 0x60102d  daddu       $v0, $v1, $zero
-    ctx->pc = 0x206e98u;
+    PS2X_PC(0x206e98u);
     SET_GPR_U64(ctx, 2, (uint64_t)GPR_U64(ctx, 3) + (uint64_t)GPR_U64(ctx, 0));
 label_206e9c:
     // 0x206e9c: 0x0  nop
-    ctx->pc = 0x206e9cu;
+    PS2X_PC(0x206e9cu);
     // NOP
 label_206ea0:
     // 0x206ea0: 0x27bd0030  addiu       $sp, $sp, 0x30
-    ctx->pc = 0x206ea0u;
+    PS2X_PC(0x206ea0u);
     SET_GPR_S32(ctx, 29, (int32_t)ADD32(GPR_U32(ctx, 29), 48));
 label_206ea4:
     // 0x206ea4: 0x0  nop
-    ctx->pc = 0x206ea4u;
+    PS2X_PC(0x206ea4u);
     // NOP
-    ctx->pc = 0x206ea8u;
+    PS2X_PC_SYNC(0x206ea8u);
 }

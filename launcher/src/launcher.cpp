@@ -393,6 +393,7 @@ namespace launcher
         // Language: Portuguese takes the English slot, with its text and accented font laid over the disc image. The
         // other languages get their save messages rewritten for the PC (a save file, not a memory card).
         e.push_back({"SHO_LANGUAGE", s.language});
+        e.push_back({"PS2X_UI_LANGUAGE", languageCode(s.uiLanguage)}); // the in-game menu (ESC)
         if (const std::string overlay = overlayPath(); !overlay.empty()) e.push_back({"PS2X_CD_OVERLAY", overlay});
         if (s.showFps) e.push_back({"SHO_FPS", "1"});
         if (s.debug) e.push_back({"PS2X_DEBUG", "1"});

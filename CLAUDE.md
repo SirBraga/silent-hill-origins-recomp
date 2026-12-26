@@ -31,12 +31,22 @@ C++ nativo.
 | `docs/WINDOWS.md` | como compilar e testar no Windows |
 | `docs/claude-memory/` | anotações acumuladas das sessões no Mac (contexto, armadilhas, como medir) |
 
-## Estado (2026-10-15)
+## Estado (2026-12-26)
 
 - O jogo roda no Mac (Metal) e no Windows (Vulkan), com menu ESC, launcher e tradução pt-BR.
 - **IOP:** recompilado. No Mac, 99,99% nativo (`PS2X_IOP_RECOMP_STATS=1`) e 0 diferenças no modo de verificação
   (`PS2X_IOP_RECOMP_VERIFY=16`).
-- **VU:** recompilado. Todos os programas do executável são recompilados (`ps2recomp/rebuild_vu.sh`).
+- **VU1:** alto nível, em C++ nativo escrito à mão, **ligado por padrão** (`src/lib/vu/ps2_vu1_native.h`, uma `Malha*` por
+  família de programas; `ps2_vu1_hle.cpp` reconhece o programa e confere). O que a versão nativa não cobre volta para o código
+  recompilado (`ps2recomp/rebuild_vu.sh`), com o mesmo resultado, só mais lento. Medido em 11 salas e na estrada: ficam fora a
+  C1 com 1023.x=8 (~0,4% da VU no saguão) e a L com pc 0 (0,01%). `PS2X_VU_NATIVE=0` ou `PS2X_VU_HLE=0` desligam;
+  `PS2X_VU_HLE_VERIFY=1` (sombra) ou `=2` (lado a lado, com lixo no que não é mantido) comparam e exigem `mismatches=0`;
+  `PS2X_VU_HLE_STATS=1` mostra os lotes aceitos e recusados por família. A comparação deixa o jogo lento.
+- **VU0:** recompilada, sem passar pelo interpretador.
+- **GS, malhas inteiras:** o renderizador lê a tira de uma vez (`strip_vertices.h`). `PS2X_GS_NATIVE_MESH=0` desliga e
+  `PS2X_GS_NATIVE_MESH_VERIFY=1` compara. O caminho do Metal ainda não foi compilado com isso.
+- **EE, cadeias de DMA:** a cadeia da VIF1 é percorrida enquanto é montada (`ps2_vif1_scan.h`, `PS2X_VIF1_SCAN_VERIFY=1`) e
+  os buffers são reaproveitados (`PS2X_DMA_CHAIN_VERIFY=1`).
 - **Cheats** (menu ESC > Cheats): `ps2recomp/overrides/sho_cheats.cpp` registra a página em `ps2_cheats.h`; o menu só
   desenha o que foi registrado. Desligados por padrão e não são salvos. A tabela de cheats dos desenvolvedores
   (0x338758) ficou no jogo, mas só é enviada ao entrar numa área; por isso os cheats são aplicados a cada quadro.
@@ -53,17 +63,17 @@ C++ nativo.
    ocorreu mais (ver Resolvidas).
    A issue #5 mostra algo parecido no Windows: a caixa "sem jogo salvo" aparece, mas o texto dela não. Não reproduzido
    na GTX 1660 Ti (o texto sai certo).
-   Com a ISO traduzida por fãs, a nossa tradução por cima deixa um bloco branco no rodapé do menu (o layout deles usa uma
-   textura que o nosso arquivo substitui); sem a sobreposição (`PS2X_CD_OVERLAY` vazio) o rodapé sai certo.
 3. **AO some nas transições de sala:** correção provável no código (quadro parado mantém os efeitos); falta um dump
    de uma transição para confirmar.
-4. **VU: entradas no meio de blocos.** O gerador `ps2recomp/diagnostics/vu1_recompile.cpp` já tem a mudança, que
-   ainda **não foi validada**; o código em `src/lib/vu/black_vu1_recompiled*` é a versão anterior, que é válida. O
-   traço de gameplay mostra 0,9% dos ciclos de VU no interpretador, por desvios que caem no meio de blocos diretos.
-   Para aplicar, rodar `ps2recomp/rebuild_vu.sh` e exigir `mismatches=0` no `ps2x_vu1_trace_replay`.
+4. **EE, escalonador:** cerca de 12% da thread do jogo. O resto do perfil é plano (as 10 funções mais pesadas do jogo somam 12
+   a 13%).
 5. **Meta: 120 fps reais** (mais quadros de verdade, sem acelerar o jogo).
 
 Resolvidas:
+- **Bloco branco no menu com a ISO traduzida por fãs:** o menu dela tem 8 texturas próprias, e a nossa tradução trocava por 4.
+  Corrigido em `launcher/src/cd_overlay.cpp`.
+- **Textura piscando na lateral:** não apareceu mais no teste de 2026-12-26. A causa nunca foi identificada; se voltar, anotar
+  a cena e o lado.
 - **Windows, 4× na GTX 1660 Ti** (`66a3928`): o renderizador lia memória write-combined. A thread do GS caiu de ~95%
   para ~30% de um núcleo.
 - **Windows, IOP a 96–98% de um núcleo** (`a47b6b1`): esperas com prazo viravam espera ocupada; agora ~9%. Usar
@@ -89,6 +99,9 @@ Resolvidas:
 
 - `[cpu]` no log: CPU por thread. `PS2X_IOP_RECOMP_STATS=1`: quanto do IOP ainda é interpretado.
   `PS2X_VU_RECOMP_STATS=1`: o mesmo para o VU (e `PS2X_VU_RECOMP_CAPTURE=<pasta>` salva programas não capturados).
+- Em caminho quente, ler `getenv` uma vez só (`static const`): no Windows cada chamada custa de 20 a 55 mil ciclos.
+- Para comparar imagens entre dois replays, usar `PS2X_GS_SYNC_PIPELINES=1`: sem ela, enquanto um shader compila em segundo
+  plano, o desenho sai por outro que arredonda diferente (até 9 níveis de 255). Engasga; não usar no jogo.
 - `gs-replay <dump> --module <módulo> --out <pasta>` / `--diff A B`: renderizador isolado.
   `PS2X_GS_NATIVE_SCANOUT_PRESENT=1` (imagem com efeitos), `..._SCANOUT_SCENE=1`, `..._SCANOUT_AO=1`.
 - Custo de GPU: `PS2X_GS_NATIVE_STATS=1` ("GPU mean"; com o jogo aberto há um piso de ~2 ms),

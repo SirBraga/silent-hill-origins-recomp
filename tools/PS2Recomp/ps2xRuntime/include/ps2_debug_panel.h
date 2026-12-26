@@ -27,7 +27,7 @@ private:
     bool m_menuAoOn = false;
     float m_menuSoft = 0.6f;
     bool m_menuSoftOn = false;
-    int m_menuScale = 0; // internal resolution for the next start (launcher.ini), 0 = not changed
+    int m_menuScale = 1; // internal resolution for the next start (launcher.ini)
     bool m_menuCheats = false; // the cheats page is shown in place of the main one
     void setMenuOpen(PS2Runtime &runtime, bool open);
     bool drawMainPage(PS2Runtime &runtime, float scale); // false when the game should close

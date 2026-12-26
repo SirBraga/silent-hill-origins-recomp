@@ -2456,10 +2456,13 @@ __attribute__((noinline)) bool VU1Interpreter::waitHazardsOfPair(uint32_t pc, ui
 //   - an indirect jump makes the continuation unknown (treated as a reader).
 // Status readers/writers (FSEQ/FSSET/FSAND/FSOR) anywhere in the image keep
 // every FMAC op exact, because the sticky bits accumulate over all of them.
-// Otherwise the sticky Z/S/U/O status bits are not maintained by dead ops.
+// Otherwise the sticky Z/S/U/O status bits are not maintained by dead ops. An FSAND that does not ask for them
+// reads the same thing as an FMAND, and counts as such a reader. (Only on VU0, where it occurs: Silent Hill Origins has
+// one program with four of them, and VU1's analysis stays as it was validated.)
 void VU1Interpreter::analyzeFastPairs(uint32_t pairCount)
 {
     enum : uint8_t { Writer = 1u, Reader = 2u, UnknownExit = 4u, MayEnd = 8u };
+    constexpr uint32_t kStickyFmacStatus = 0x3C0u; // ZS, SS, US, OS in the status register and in FSAND's immediate
     std::array<uint8_t, kMaxDecodedPairs> kind{};
     std::array<uint16_t, kMaxDecodedPairs> branchSuccessor;
     branchSuccessor.fill(0xFFFFu);
@@ -2493,6 +2496,8 @@ void VU1Interpreter::analyzeFastPairs(uint32_t pairCount)
         const uint32_t opHi = (d.lower >> 25) & 0x7Fu;
         if (opHi == 0x18u || opHi == 0x1Au || opHi == 0x1Bu)
             kind[p] |= Reader;
+        else if (m_unit == Unit::VU0 && opHi == 0x16u && (d.lower & kStickyFmacStatus) == 0u)
+            kind[p] |= Reader; // FSAND of bits that come from the last visible FMAC op alone, as the MAC flags do
         else if (opHi == 0x14u || opHi == 0x16u || opHi == 0x17u) // FSEQ/FSAND/FSOR; FSSET only writes
             statusUsed = true;
         else if (opHi == 0x24u || opHi == 0x25u)
@@ -3127,6 +3132,9 @@ void VU1Interpreter::runFast(uint8_t *vuCode, uint32_t codeSize,
         drainLazyFlags();
     if (m_cycle < budgetEnd && !m_stopRequested)
         commitReadyPipelines();
+    static const bool hle = hleEnabled();
+    if (__builtin_expect(hle, 0) && recompiled && m_unit == Unit::VU1 && !m_stopRequested)
+        programEnded = hleTry(codeSize, vuData, dataSize, budgetEnd);
 
     RecompiledImage wholeImage = nullptr;
     const RecompiledImage *programOwners = nullptr;
@@ -3240,6 +3248,8 @@ void VU1Interpreter::runFast(uint8_t *vuCode, uint32_t codeSize,
     resolveLazyFlags();
     resolveLazyClip();
     m_state.cycles = m_cycle;
+    if (__builtin_expect(hle, 0) && recompiled && m_unit == Unit::VU1)
+        hleCompare(vuCode, codeSize, vuData, dataSize);
 #if defined(PS2X_VU_SIMD)
     m_fzActive = false;
     if (previousFpcr != vuFpcr)

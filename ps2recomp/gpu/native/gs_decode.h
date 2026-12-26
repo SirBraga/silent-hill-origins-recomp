@@ -3,6 +3,7 @@
 #pragma once
 
 #include "runtime/gs/ps2_gs_memory.h"
+#include "strip_vertices.h"
 
 #include <algorithm>
 #if defined(__aarch64__)
@@ -20,6 +21,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+
+// A knob read on a hot path: getenv takes a process-wide lock (contended by the other threads), so read it once.
+#define GS_ENV_FLAG(name) ([] { static const bool set = std::getenv(name) != nullptr; return set; }())
 
 namespace gsn
 {
@@ -160,6 +164,13 @@ namespace gsn
         virtual void sprite(const Vertex &a, const Vertex &b) = 0;
         virtual void line(const Vertex &a, const Vertex &b) = 0;
         virtual void point(const Vertex &a) = 0;
+        // `count` vertices of a triangle strip still in their packet (strip_vertices.h), after two of the same packet that
+        // went one by one. False: nothing was done, and these go one by one too.
+        virtual bool strip(const uint8_t *, uint32_t) { return false; }
+        // PS2X_GS_NATIVE_MESH_VERIFY=1, around a strip(): before it; after it, to keep what it made and go back; and after
+        // the same vertices went one by one, to compare (true: the same). What stays is what one by one made.
+        enum class StripCheck { Before, Rewind, Compare };
+        virtual bool stripCheck(StripCheck) { return true; }
         // Pixels were changed in VRAM by a host transfer; blocks are 256 bytes.
         virtual void vramWritten(const std::vector<uint16_t> &blocks) = 0;
         // A host transfer ended: where it went, a hash of what was sent and the blocks it covers (changed or not).
@@ -177,6 +188,13 @@ namespace gsn
         Registers regs;
         uint8_t *vram = nullptr;
         Sink *sink = nullptr;
+#if defined(GS_STRIP_VERTICES)
+        bool strips = true; // whole strips at a time (PS2X_GS_NATIVE_MESH=0: one vertex at a time)
+#else
+        bool strips = false;
+#endif
+        bool verifyStrips = false;
+        uint64_t stripsVerified = 0, stripVerticesVerified = 0, stripMismatches = 0;
 
         void reset()
         {
@@ -276,6 +294,25 @@ namespace gsn
                     // PACKED: one register per quadword.
                     uint32_t count = std::min(path.left, (size - at) / 16u);
                     path.left -= count;
+                    // ST, RGBAQ, XYZF2: a vertex of the game's meshes, over 98% of what Silent Hill Origins sends.
+                    if (path.nreg == 3u && path.index == 0u && (path.regs & 0xFFFu) == 0x412u)
+                    {
+                        if (strips && (regs.prim & 7u) == 4u && count >= 3u * kLeastStrip)
+                        {
+                            // The strip may go on from another packet: two vertices one by one, and the rest has all it needs here.
+                            meshVertex(data + at);
+                            meshVertex(data + at + kStripVertexBytes);
+                            at += 2u * kStripVertexBytes;
+                            count -= 6u;
+                            if (const uint32_t rest = count / 3u; takeStrip(data + at, rest))
+                            {
+                                at += rest * kStripVertexBytes;
+                                count -= rest * 3u;
+                            }
+                        }
+                        for (; count >= 3u; count -= 3u, at += kStripVertexBytes)
+                            meshVertex(data + at);
+                    }
                     for (; count != 0u; --count, at += 16u)
                     {
                         const uint32_t descriptor = uint32_t(path.regs >> (4u * path.index)) & 15u;
@@ -347,6 +384,115 @@ namespace gsn
         }
 
     private:
+        static constexpr uint32_t kLeastStrip = 5u; // vertices
+
+        // ST, RGBAQ, XYZF2 of a PACKED packet.
+        void meshVertex(const uint8_t *from)
+        {
+            uint64_t rg, ba, xy, zf;
+            std::memcpy(&regs.s, from, 4);
+            std::memcpy(&regs.t, from + 4, 4);
+            std::memcpy(&packedQ, from + 8, 4);
+            std::memcpy(&rg, from + 16, 8);
+            std::memcpy(&ba, from + 24, 8);
+            std::memcpy(&xy, from + 32, 8);
+            std::memcpy(&zf, from + 40, 8);
+            regs.rgbaq = (rg & 0xFFu) | ((rg >> 24) & 0xFF00u) | ((ba & 0xFFu) << 16) | (((ba >> 32) & 0xFFu) << 24);
+            regs.q = packedQ;
+            kick(uint32_t(xy) & 0xFFFFu, uint32_t(xy >> 32) & 0xFFFFu, uint32_t(zf >> 4) & 0xFFFFFFu, uint8_t(zf >> 36), ((zf >> 47) & 1u) == 0u);
+        }
+
+        // What a vertex leaves behind: the registers and the queue of the strip.
+        struct VertexState
+        {
+            float s, t, q, packedQ;
+            uint64_t rgbaq;
+            Vertex queue[3];
+            uint32_t queued;
+        };
+        VertexState vertexState() const { return {regs.s, regs.t, regs.q, packedQ, regs.rgbaq, {queue[0], queue[1], queue[2]}, queued}; }
+        void setVertexState(const VertexState &state)
+        {
+            regs.s = state.s;
+            regs.t = state.t;
+            regs.q = state.q;
+            packedQ = state.packedQ;
+            regs.rgbaq = state.rgbaq;
+            for (int i = 0; i < 3; ++i)
+                queue[i] = state.queue[i];
+            queued = state.queued;
+        }
+        static bool same(const VertexState &a, const VertexState &b)
+        {
+            const auto bits = [](float v) { uint32_t u; std::memcpy(&u, &v, 4); return u; };
+            bool equal = bits(a.s) == bits(b.s) && bits(a.t) == bits(b.t) && bits(a.q) == bits(b.q) && bits(a.packedQ) == bits(b.packedQ) && a.rgbaq == b.rgbaq && a.queued == b.queued;
+            for (int i = 0; i < 3; ++i)
+            {
+                const Vertex &x = a.queue[i], &y = b.queue[i];
+                equal = equal && x.x == y.x && x.y == y.y && x.z == y.z && x.rgba == y.rgba && bits(x.s) == bits(y.s) && bits(x.t) == bits(y.t) && bits(x.q) == bits(y.q)
+                    && x.u == y.u && x.v == y.v && x.fog == y.fog;
+            }
+            return equal;
+        }
+
+        // `count` vertices of a strip at once, after two of the same packet. False: they go one by one.
+        bool takeStrip(const uint8_t *vertices, uint32_t count)
+        {
+            if (verifyStrips)
+                return verifyStrip(vertices, count);
+            if (!sink->strip(vertices, count))
+                return false;
+            leaveStrip(vertices + size_t(count) * kStripVertexBytes);
+            return true;
+        }
+        // The state after a strip: its last three vertices, which end at `end`.
+        void leaveStrip(const uint8_t *end)
+        {
+            for (uint32_t i = 0; i < 3u; ++i)
+            {
+                const uint8_t *const from = end - (3u - i) * kStripVertexBytes;
+                uint32_t colour[4], place[4];
+                std::memcpy(colour, from + 16, 16);
+                std::memcpy(place, from + 32, 16);
+                Vertex &vertex = queue[i];
+                vertex.x = int32_t(place[0] & 0xFFFFu);
+                vertex.y = int32_t(place[1] & 0xFFFFu);
+                vertex.z = (place[2] >> 4) & 0xFFFFFFu;
+                vertex.rgba = (colour[0] & 0xFFu) | ((colour[1] & 0xFFu) << 8) | ((colour[2] & 0xFFu) << 16) | ((colour[3] & 0xFFu) << 24);
+                std::memcpy(&vertex.s, from, 4);
+                std::memcpy(&vertex.t, from + 4, 4);
+                std::memcpy(&vertex.q, from + 8, 4);
+                vertex.u = uint16_t(regs.uv & 0x3FFFu);
+                vertex.v = uint16_t((regs.uv >> 16) & 0x3FFFu);
+                vertex.fog = uint8_t(place[3] >> 4);
+            }
+            queued = 3u;
+            regs.s = queue[2].s;
+            regs.t = queue[2].t;
+            regs.q = packedQ = queue[2].q;
+            regs.rgbaq = queue[2].rgba;
+        }
+        // Both ways, compared: what the sink drew and what the vertices leave behind.
+        bool verifyStrip(const uint8_t *vertices, uint32_t count)
+        {
+            const VertexState before = vertexState();
+            sink->stripCheck(Sink::StripCheck::Before);
+            if (!sink->strip(vertices, count))
+                return false;
+            leaveStrip(vertices + size_t(count) * kStripVertexBytes);
+            const VertexState after = vertexState();
+            setVertexState(before);
+            sink->stripCheck(Sink::StripCheck::Rewind);
+            for (uint32_t i = 0; i < count; ++i)
+                meshVertex(vertices + size_t(i) * kStripVertexBytes);
+            const bool drawnSame = sink->stripCheck(Sink::StripCheck::Compare), leftSame = same(vertexState(), after);
+            ++stripsVerified;
+            stripVerticesVerified += count;
+            if ((!drawnSame || !leftSame) && stripMismatches++ < 20u)
+                std::fprintf(stderr, "[native-gs] mesh mismatch #%llu: strip of %u vertices:%s%s\n", (unsigned long long)stripMismatches, count, drawnSame ? "" : " what it draws", leftSame ? "" : " the state it leaves");
+            return true;
+        }
+
         uint64_t transferRectKey() const
         {
             return ((regs.bitbltbuf >> 32) * 0x9E3779B97F4A7C15ull) ^ ((regs.trxpos >> 32) * 0xD6E8FEB86659FD93ull) ^ regs.trxreg;
@@ -557,7 +703,7 @@ namespace gsn
             // Textures may be about to change under what is queued.
             if (regs.trxdir != 3u)
                 sink->stateChanging();
-            if (regs.trxdir != 3u && std::getenv("PS2X_GS_NATIVE_XFER_LOG"))
+            if (regs.trxdir != 3u && GS_ENV_FLAG("PS2X_GS_NATIVE_XFER_LOG"))
             {
                 static unsigned n = 0;
                 if (n++ < 4000u)
@@ -568,7 +714,7 @@ namespace gsn
             }
             if (regs.trxdir == 2u)
                 sink->localCopy(regs.bitbltbuf, regs.trxpos, regs.trxreg);
-            if (regs.trxdir == 2u && std::getenv("PS2X_GS_NATIVE_COPY_LOG"))
+            if (regs.trxdir == 2u && GS_ENV_FLAG("PS2X_GS_NATIVE_COPY_LOG"))
             {
                 static unsigned n = 0;
                 if (n++ < 40u)

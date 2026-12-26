@@ -260,6 +260,16 @@ namespace direct
     }
     static inline __attribute__((always_inline)) V D_merge(uint32_t dest, V value, V old) { return vbslq_f32(D_mask(dest), value, old); }
     static inline __attribute__((always_inline)) V D_vf0() { const float lanes[4] = {0.0f, 0.0f, 0.0f, 1.0f}; return vld1q_f32(lanes); }
+    // A constant the compiler must not see through.
+    static inline __attribute__((always_inline)) V D_opaque(V v)
+    {
+#if defined(__SSE4_1__)
+        __asm__("" : "+x"(v));
+#else
+        __asm__("" : "+w"(v));
+#endif
+        return v;
+    }
     static inline __attribute__((always_inline)) V D_zeroW(V v) { return vsetq_lane_f32(0.0f, v, 3); }
     static inline __attribute__((always_inline)) V D_scalar(float value) { return vdupq_n_f32(vuNormalizeOperand(value)); }
     static inline __attribute__((always_inline)) V D_load(const uint8_t *data, uint32_t address) { return vreinterpretq_f32_u8(vld1q_u8(data + address)); }
@@ -273,6 +283,13 @@ namespace direct
         record.dest = dest;
         record.kind = kind;
         record.noStatus = false;
+    }
+    // Blocks deliver a due Q (and P) only where something can see it, which is exact as long as nothing else waits
+    // in the pipelines: the queues of the interpreter must be empty, and at most one EFU result on its way.
+    static inline __attribute__((always_inline)) bool D_onlyQ(const VU1Interpreter &vu)
+    {
+        return __builtin_expect((vu.m_flagPending | vu.m_storePending | vu.m_vfPending | vu.m_viPending | vu.m_accPending) == 0u &&
+                                !(vu.m_efu[0].valid && vu.m_efu[1].valid), 1);
     }
     static __attribute__((noinline)) uint64_t D_commitSlow(VU1Interpreter &vu, uint64_t cycle)
     {
@@ -298,6 +315,13 @@ namespace direct
         }
         return D_commitSlow(vu, cycle);
     }
+#if defined(__SSE4_1__)
+    // Sign bits of the lanes as a VU field mask: x is bit 3, w is bit 0.
+    static inline __attribute__((always_inline)) uint32_t D_lanes(uint32x4_t v)
+    {
+        return static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_shuffle_epi32((__m128i)v, _MM_SHUFFLE(0, 1, 2, 3)))));
+    }
+#endif
     static __attribute__((noinline)) uint32_t D_macSlow(VU1Interpreter &vu, uint64_t cycle)
     {
         vu.m_cycle = cycle;
@@ -327,6 +351,31 @@ namespace direct
         const VU1Interpreter::LazyFlags &record = vu.m_lazy[(end - 1u) & 7u];
         if (__builtin_expect(record.noStatus, 0))
             return D_macSlow(vu, cycle);
+#if defined(__SSE4_1__)
+        // The lanes go to a scalar at once (movmskps, with x first as in `dest`) instead of being weighted and added up.
+        const V x = vld1q_f32(record.x), y = vld1q_f32(record.y);
+        V result;
+        uint32x4_t exactLanes;
+        if (record.kind == VU1Interpreter::FmacMul)
+        {
+            result = vmulq_f32(x, y);
+            exactLanes = vorrq_u32(vceqzq_f32(x), vceqzq_f32(y));
+        }
+        else if (record.kind == VU1Interpreter::FmacSub)
+        {
+            result = vsubq_f32(x, y);
+            exactLanes = vceqq_f32(x, y);
+        }
+        else
+        {
+            result = vaddq_f32(x, y);
+            exactLanes = vceqq_f32(x, vnegq_f32(y));
+        }
+        const uint32_t zeroBits = D_lanes(vceqzq_u32(vandq_u32(vreinterpretq_u32_f32(result), vdupq_n_u32(0x7F800000u)))) & record.dest;
+        if (__builtin_expect((zeroBits & ~D_lanes(exactLanes)) != 0u, 0))
+            return D_macSlow(vu, cycle);
+        const uint32_t signBits = D_lanes(vreinterpretq_u32_f32(result)) & record.dest;
+#else
         const V x = vld1q_f32(record.x), y = vld1q_f32(record.y);
         const uint32_t weightValues[4] = {8u, 4u, 2u, 1u};
         const uint32x4_t weights = vld1q_u32(weightValues);
@@ -353,12 +402,99 @@ namespace direct
             return D_macSlow(vu, cycle);
         const uint32_t zeroBits = vaddvq_u32(vandq_u32(zero, weights));
         const uint32_t signBits = vaddvq_u32(vandq_u32(vandq_u32(vcltzq_s32(vreinterpretq_s32_u32(bits)), dest), weights));
+#endif
         const uint32_t mac = zeroBits | (signBits << 4);
         const uint32_t current = (zeroBits != 0u ? 1u : 0u) | (signBits != 0u ? 2u : 0u);
         vu.m_state.mac = mac;
         vu.m_state.status = (vu.m_state.status & 0xFF0u) | current | (current << 6);
         vu.m_lazyApplied = end;
         return mac;
+    }
+    // Writes a record a block had kept in its locals, in cycle order: the ones after it in the ring are newer.
+    static __attribute__((noinline)) void D_insert(VU1Interpreter &vu, V x, V y, uint8_t kind, uint8_t dest, uint64_t cycle)
+    {
+        const uint64_t ready = cycle + VU1Interpreter::kFmacLatency;
+        uint32_t at = vu.m_lazyCount++;
+        for (uint32_t moved = 0; moved != 7u && at != vu.m_lazyApplied && vu.m_lazy[(at - 1u) & 7u].readyCycle > ready; ++moved, --at)
+            vu.m_lazy[at & 7u] = vu.m_lazy[(at - 1u) & 7u];
+        VU1Interpreter::LazyFlags &record = vu.m_lazy[at & 7u];
+        vst1q_f32(record.x, x);
+        vst1q_f32(record.y, y);
+        record.readyCycle = ready;
+        record.dest = dest;
+        record.kind = kind;
+        record.noStatus = false;
+    }
+    // D_mac() when the block knows which record is visible: x (kind) y of the pair issued at `issued`, still in its
+    // locals. `newer` records after it are in the ring, none of them out of the pipeline.
+    static inline __attribute__((always_inline)) uint32_t D_macOf(VU1Interpreter &vu, V x, V y, uint8_t kind, uint8_t recordDest, uint64_t issued, uint64_t cycle, uint32_t newer)
+    {
+#if defined(__SSE4_1__)
+        // The lanes go to a scalar at once (movmskps, with x first as in `dest`) instead of being weighted and added up.
+        V result;
+        uint32x4_t exactLanes;
+        if (kind == VU1Interpreter::FmacMul)
+        {
+            result = vmulq_f32(x, y);
+            exactLanes = vorrq_u32(vceqzq_f32(x), vceqzq_f32(y));
+        }
+        else if (kind == VU1Interpreter::FmacSub)
+        {
+            result = vsubq_f32(x, y);
+            exactLanes = vceqq_f32(x, y);
+        }
+        else
+        {
+            result = vaddq_f32(x, y);
+            exactLanes = vceqq_f32(x, vnegq_f32(y));
+        }
+        const uint32_t zeroBits = D_lanes(vceqzq_u32(vandq_u32(vreinterpretq_u32_f32(result), vdupq_n_u32(0x7F800000u)))) & recordDest;
+        if (__builtin_expect((zeroBits & ~D_lanes(exactLanes)) != 0u, 0))
+        {
+            D_insert(vu, x, y, kind, recordDest, issued);
+            return D_macSlow(vu, cycle);
+        }
+        const uint32_t signBits = D_lanes(vreinterpretq_u32_f32(result)) & recordDest;
+#else
+        const uint32_t weightValues[4] = {8u, 4u, 2u, 1u};
+        const uint32x4_t weights = vld1q_u32(weightValues);
+        const uint32x4_t dest = vtstq_u32(vdupq_n_u32(recordDest), weights);
+        uint32x4_t bits, exactZero;
+        if (kind == VU1Interpreter::FmacMul)
+        {
+            bits = vreinterpretq_u32_f32(vmulq_f32(x, y));
+            exactZero = vorrq_u32(vceqzq_f32(x), vceqzq_f32(y));
+        }
+        else if (kind == VU1Interpreter::FmacSub)
+        {
+            bits = vreinterpretq_u32_f32(vsubq_f32(x, y));
+            exactZero = vceqq_f32(x, y);
+        }
+        else
+        {
+            bits = vreinterpretq_u32_f32(vaddq_f32(x, y));
+            exactZero = vceqq_f32(x, vnegq_f32(y));
+        }
+        const uint32x4_t zero = vandq_u32(vceqzq_u32(vandq_u32(bits, vdupq_n_u32(0x7F800000u))), dest);
+        // A zero that is not an exact zero is an underflow (or a product below every denormal): exact path.
+        if (__builtin_expect(vmaxvq_u32(vbicq_u32(zero, exactZero)) != 0u, 0))
+        {
+            D_insert(vu, x, y, kind, recordDest, issued);
+            return D_macSlow(vu, cycle);
+        }
+        const uint32_t zeroBits = vaddvq_u32(vandq_u32(zero, weights));
+        const uint32_t signBits = vaddvq_u32(vandq_u32(vandq_u32(vcltzq_s32(vreinterpretq_s32_u32(bits)), dest), weights));
+#endif
+        const uint32_t mac = zeroBits | (signBits << 4);
+        const uint32_t current = (zeroBits != 0u ? 1u : 0u) | (signBits != 0u ? 2u : 0u);
+        vu.m_state.mac = mac;
+        vu.m_state.status = (vu.m_state.status & 0xFF0u) | current | (current << 6);
+        vu.m_lazyApplied = vu.m_lazyCount - newer;
+        return mac;
+    }
+    static __attribute__((noinline)) uint32_t D_macRare(VU1Interpreter &vu, V x, V y, uint8_t kind, uint8_t dest, uint64_t issued, uint64_t cycle, uint32_t newer)
+    {
+        return D_macOf(vu, x, y, kind, dest, issued, cycle, newer);
     }
     // Waits (cycle by cycle, pipelines included) until `target`; false when the budget ran out first.
     static __attribute__((noinline)) bool D_wait(VU1Interpreter &vu, uint64_t cycle, uint64_t target, uint64_t budgetEnd)
@@ -435,6 +571,16 @@ namespace direct
     {
         // |x|,|y|,|z| against |w| as integers (a zero exponent in w counts as the largest denormal), like
         // the interpreter's CLIP; blocks only run with the clip flags kept on demand.
+#if defined(__SSE4_1__)
+        const __m128i w = _mm_and_si128(_mm_shuffle_epi32((__m128i)limitSource, _MM_SHUFFLE(3, 3, 3, 3)), _mm_set1_epi32(0x7FFFFFFF));
+        const __m128i limit = _mm_max_epi32(w, _mm_set1_epi32(0x007FFFFF));
+        const __m128i bits = (__m128i)value;
+        const uint32_t plus = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(bits, limit))));
+        const uint32_t minus = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(_mm_xor_si128(bits, _mm_set1_epi32(INT32_MIN)), limit))));
+        // Bits 0, 1, 2 to 0, 2, 4 (the W lane does not count).
+        static constexpr uint8_t spread[16] = {0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15, 0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15};
+        const uint32_t flags = spread[plus] | (uint32_t(spread[minus]) << 1);
+#else
         const uint32_t wBits = vgetq_lane_u32(vreinterpretq_u32_f32(limitSource), 3);
         const int32_t limit = (wBits & 0x7F800000u) != 0u ? static_cast<int32_t>(wBits & 0x7FFFFFFFu) : 0x007FFFFF;
         const int32x4_t bits = vreinterpretq_s32_f32(value);
@@ -442,6 +588,7 @@ namespace direct
         const uint32x4_t minus = vcgtq_s32(veorq_s32(bits, vdupq_n_s32(INT32_MIN)), vdupq_n_s32(limit));
         const uint32_t plusWeights[4] = {0x01u, 0x04u, 0x10u, 0u}, minusWeights[4] = {0x02u, 0x08u, 0x20u, 0u};
         const uint32_t flags = vaddvq_u32(vorrq_u32(vandq_u32(plus, vld1q_u32(plusWeights)), vandq_u32(minus, vld1q_u32(minusWeights))));
+#endif
         vu.m_workingClip = ((vu.m_workingClip << 6) | flags) & 0xFFFFFFu;
         vu.m_lazyClip[vu.m_lazyClipCount++ & 7u] = {cycle + VU1Interpreter::kFmacLatency, vu.m_workingClip};
     }
@@ -490,6 +637,7 @@ namespace direct
         uint32_t suppressReg = 0; // VF register the lower instruction must not write (see emitBlock)
         uint32_t jumpMask = 0;    // microcode address mask, for the target of JR/JALR
         uint32_t upperWord = 0;   // upper instruction of the pair being emitted
+        bool keepFlush = false;   // VU0: hide VF0's constants from the C++ compiler (see upper())
         // Second pass of emitBlock(): registers the block never writes. Their clamped / normalized forms are
         // computed once, before the block's body (and before its loop, if it loops).
         const bool *invariant = nullptr;
@@ -622,8 +770,19 @@ namespace direct
                 }
                 else
                 {
-                    add("                    const V x = %s;\n", operand(u.fs, lanes, true).c_str());
-                    add("                    const V y = %s;\n", rhsOperand(true).c_str());
+                    x = operand(u.fs, lanes, true);
+                    y = rhsOperand(true);
+                    // x * 1 and x - 0: the C++ compiler would drop the operation, and with it the flush of a denormal x to
+                    // zero. (VU0 only, where the EE's own arithmetic can leave denormals; VU1's code stays as validated.)
+                    if (keepFlush && u.fmac != kFmacAdd)
+                    {
+                        if (u.fs == 0u)
+                            x = "D_opaque(" + x + ")";
+                        if (u.ft == 0u && (u.rhs == Upper::Bc || u.rhs == Upper::Vt))
+                            y = "D_opaque(" + y + ")";
+                    }
+                    add("                    const V x = %s;\n", x.c_str());
+                    add("                    const V y = %s;\n", y.c_str());
                 }
                 add("                    const V u = %s(x, y);\n",
                     u.fmac == kFmacAdd ? "vaddq_f32" : (u.fmac == kFmacSub ? "vsubq_f32" : "vmulq_f32"));
@@ -902,6 +1061,7 @@ namespace direct
         Emitter e;
         e.invariant = invariantVf;
         e.jumpMask = pcMask;
+        e.keepFlush = pcMask == 0xFFFu;
         // Pairs that may have to wait: the cycle base can move there, and they look at the ready times.
         const auto waitCapable = [&](uint32_t k)
         {

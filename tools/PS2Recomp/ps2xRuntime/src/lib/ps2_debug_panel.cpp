@@ -2230,6 +2230,114 @@ namespace
         for (const auto &l : lines)
             out << l << "\n";
     }
+
+    // The menu's texts are written in Portuguese, as the launcher's are (launcher/src/i18n.cpp). PS2X_UI_LANGUAGE=en
+    // (the language chosen in the launcher) shows the English here; a text without one stays as it is.
+    const char *menuText(const char *pt)
+    {
+        static const bool english = [] { const char *v = std::getenv("PS2X_UI_LANGUAGE"); return v && std::strcmp(v, "en") == 0; }();
+        if (!english)
+            return pt;
+        static constexpr const char *texts[][2] = {
+            {"PAUSADO", "PAUSED"},
+            {"Continuar", "Resume"},
+            {"Cheats (%d ligado)", "Cheats (%d on)"},
+            {"Cheats (%d ligados)", "Cheats (%d on)"},
+            {"GRÁFICOS", "GRAPHICS"},
+            {"Gama %.2f", "Gamma %.2f"},
+            {"Brilho %.2f", "Brightness %.2f"},
+            {"Nitidez", "Sharpening"},
+            {"Intensidade %.2f", "Strength %.2f"},
+            {"Oclusão de ambiente", "Ambient occlusion"},
+            {"Sombras suaves", "Soft shadows"},
+            {"Suavidade %.2f", "Softness %.2f"},
+            {"Suavizar bordas: desligado", "Edge smoothing: off"},
+            {"Suavizar bordas: FXAA", "Edge smoothing: FXAA"},
+            {"Suavizar bordas: SMAA", "Edge smoothing: SMAA"},
+            {"Resolução interna: %dx", "Internal resolution: %dx"},
+            {"A nova resolução vale ao abrir o jogo de novo.", "The new resolution applies the next time the game starts."},
+            {"Fechar o jogo", "Quit game"},
+            {"ESC volta ao jogo", "ESC returns to the game"},
+            {"Voltar", "Back"},
+            {"Será feito quando você voltar ao jogo.", "It will be done when you return to the game."},
+            {"Vale uma vez, ao clicar.", "Works once per click."},
+            {"Disponível só durante o jogo.", "Only available during gameplay."},
+            {"Desligar todos", "Turn all off"},
+            {"Voltam desligados ao abrir o jogo de novo.", "They are off again the next time the game starts."},
+            // The cheats page is registered by the game's module (ps2_cheats.h), in Portuguese.
+            {"Invencível", "Invincible"},
+            {"Travis não perde vida.", "Travis does not lose health."},
+            {"Morte com um golpe", "One-hit kills"},
+            {"Qualquer golpe ou tiro derruba o inimigo.", "Any hit or shot takes the enemy down."},
+            {"Fôlego infinito", "Infinite stamina"},
+            {"Correr e lutar não cansa.", "Running and fighting are not tiring."},
+            {"Munição infinita", "Infinite ammo"},
+            {"A arma na mão fica sempre carregada.", "The weapon in hand is always loaded."},
+            {"Armas não quebram", "Unbreakable weapons"},
+            {"Armas de combate corpo a corpo não se desgastam.", "Melee weapons do not wear out."},
+            {"Velocidade dupla", "Double speed"},
+            {"Travis se move duas vezes mais rápido.", "Travis moves twice as fast."},
+            {"Encher a vida", "Refill health"},
+            {"Recupera toda a vida.", "Restores all health."},
+            {"Revelar os mapas", "Reveal the maps"},
+            {"Marca todos os mapas do jogo como encontrados.", "Marks every map in the game as found."},
+        };
+        for (const auto &text : texts)
+            if (std::strcmp(text[0], pt) == 0)
+                return text[1];
+        return pt;
+    }
+
+    constexpr float kMenuFontSize = 16.0f, kMenuHelpSize = 13.0f;
+
+    // The launcher's font; the built-in one when the system has neither.
+    ImFont *menuFont()
+    {
+        static ImFont *const font = []() -> ImFont *
+        {
+            for (const char *path : {"C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/arial.ttf", "/System/Library/Fonts/SFNS.ttf"})
+                if (std::error_code error; std::filesystem::exists(path, error))
+                    if (ImFont *loaded = ImGui::GetIO().Fonts->AddFontFromFileTTF(path))
+                        return loaded;
+            return nullptr;
+        }();
+        return font;
+    }
+
+    // The launcher's colours (launcher/src/ui.cpp, applyTheme), only while the menu is drawn.
+    void applyMenuStyle(float scale)
+    {
+        ImGuiStyle &style = ImGui::GetStyle();
+        style.WindowPadding = {18.0f * scale, 14.0f * scale};
+        style.FramePadding = {9.0f * scale, 3.5f * scale};
+        style.ItemSpacing = {8.0f * scale, 5.0f * scale};
+        style.ItemInnerSpacing = {8.0f * scale, 4.0f * scale};
+        style.WindowRounding = style.PopupRounding = 8.0f * scale;
+        style.FrameRounding = style.GrabRounding = 5.0f * scale;
+        style.GrabMinSize = 12.0f * scale;
+        style.ScrollbarSize = 10.0f * scale;
+        const ImVec4 raised{0.118f, 0.118f, 0.133f, 1.0f}, line{0.188f, 0.188f, 0.212f, 1.0f}, accent{0.898f, 0.196f, 0.176f, 1.0f};
+        ImVec4 *c = style.Colors;
+        c[ImGuiCol_Text] = {0.929f, 0.929f, 0.937f, 1.0f};
+        c[ImGuiCol_TextDisabled] = {0.604f, 0.604f, 0.627f, 1.0f};
+        c[ImGuiCol_WindowBg] = {0.043f, 0.043f, 0.047f, 0.97f};
+        c[ImGuiCol_PopupBg] = raised;
+        c[ImGuiCol_Border] = c[ImGuiCol_Separator] = line;
+        c[ImGuiCol_FrameBg] = c[ImGuiCol_Button] = raised;
+        c[ImGuiCol_FrameBgHovered] = c[ImGuiCol_FrameBgActive] = c[ImGuiCol_ButtonHovered] = line;
+        c[ImGuiCol_ButtonActive] = c[ImGuiCol_Header] = c[ImGuiCol_HeaderHovered] = c[ImGuiCol_HeaderActive] = {accent.x, accent.y, accent.z, 0.35f};
+        c[ImGuiCol_CheckMark] = accent;
+        c[ImGuiCol_SliderGrab] = c[ImGuiCol_SliderGrabActive] = {accent.x, accent.y, accent.z, 0.5f}; // the value is written over it
+    }
+
+    void menuHelp(const char *text, float scale)
+    {
+        ImGui::PushFont(nullptr, kMenuHelpSize * scale);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextWrapped("%s", text);
+        ImGui::PopStyleColor();
+        ImGui::PopFont();
+    }
 }
 #endif
 
@@ -2268,6 +2376,7 @@ void PS2DebugPanel::setMenuOpen(PS2Runtime &runtime, bool open)
                 m_menuSoftOn = s > 0.0f;
                 if (m_menuSoftOn) m_menuSoft = s;
             }
+            if (const char *v = std::getenv("PS2X_GS_NATIVE_SCALE")) m_menuScale = std::clamp(std::atoi(v), 1, 6);
             if (const char *v = std::getenv("PS2X_SOFT_SHADOWS_AMOUNT")) m_menuSoft = std::clamp(float(std::atof(v)), 0.05f, 1.0f);
         }
     }
@@ -2287,23 +2396,18 @@ void PS2DebugPanel::setMenuOpen(PS2Runtime &runtime, bool open)
 void PS2DebugPanel::drawCheatsPage(PS2Runtime &runtime, float scale)
 {
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
-    const ImVec2 button{-1.0f, 32.0f * scale};
-    const auto help = [scale](const char *text)
-    {
-        ImGui::SetWindowFontScale(scale * 0.95f);
-        ImGui::TextDisabled("%s", text);
-        ImGui::SetWindowFontScale(scale * 1.15f);
-    };
+    const ImVec2 button{-1.0f, 29.0f * scale};
+    const auto help = [scale](const char *text) { menuHelp(menuText(text), scale); };
     ps2_cheats::Page &page = ps2_cheats::page();
     ImGui::TextColored({0.9f, 0.2f, 0.18f, 1.0f}, "CHEATS");
     ImGui::Separator();
-    if (ImGui::Button("Voltar", button))
+    if (ImGui::Button(menuText("Voltar"), button))
         m_menuCheats = false;
     ImGui::Spacing();
     for (ps2_cheats::Toggle &toggle : page.toggles)
     {
         bool on = toggle.on.load(std::memory_order_relaxed);
-        if (ImGui::Checkbox(toggle.label, &on))
+        if (ImGui::Checkbox(menuText(toggle.label), &on))
             toggle.on.store(on, std::memory_order_relaxed);
         help(toggle.help);
     }
@@ -2321,15 +2425,15 @@ void PS2DebugPanel::drawCheatsPage(PS2Runtime &runtime, float scale)
         if (&action != &page.actions.front())
             ImGui::SameLine();
         ImGui::BeginDisabled(!inGame || requested);
-        if (ImGui::Button(action.label, half))
+        if (ImGui::Button(menuText(action.label), half))
             action.requested.store(true, std::memory_order_relaxed);
         ImGui::EndDisabled();
         if (action.help[0] && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip("%s", action.help);
+            ImGui::SetTooltip("%s", menuText(action.help));
     }
     help(waiting ? "Será feito quando você voltar ao jogo." : inGame ? "Vale uma vez, ao clicar." : "Disponível só durante o jogo.");
     ImGui::BeginDisabled(ps2_cheats::activeCount() == 0);
-    if (ImGui::Button("Desligar todos", button))
+    if (ImGui::Button(menuText("Desligar todos"), button))
         ps2_cheats::switchAllOff();
     ImGui::EndDisabled();
     help("Voltam desligados ao abrir o jogo de novo.");
@@ -2343,22 +2447,24 @@ bool PS2DebugPanel::drawMainPage(PS2Runtime &runtime, float scale)
 {
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
     bool keepRunning = true;
-    ImGui::TextColored({0.9f, 0.2f, 0.18f, 1.0f}, "PAUSADO");
+    ImGui::TextColored({0.9f, 0.2f, 0.18f, 1.0f}, "%s", menuText("PAUSADO"));
     ImGui::Separator();
-    const ImVec2 button{-1.0f, 32.0f * scale};
-    if (ImGui::Button("Continuar", button))
+    const ImVec2 button{-1.0f, 29.0f * scale};
+    if (ImGui::Button(menuText("Continuar"), button))
         setMenuOpen(runtime, false);
     if (ps2_cheats::available())
     {
         const int active = ps2_cheats::activeCount();
-        const std::string label = active ? "Cheats (" + std::to_string(active) + (active == 1 ? " ligado)" : " ligados)") : std::string("Cheats");
-        if (ImGui::Button((label + "###cheats").c_str(), button))
+        char label[64] = "Cheats";
+        if (active)
+            std::snprintf(label, sizeof label, menuText(active == 1 ? "Cheats (%d ligado)" : "Cheats (%d ligados)"), active);
+        if (ImGui::Button((std::string(label) + "###cheats").c_str(), button))
             m_menuCheats = true;
     }
     ImGui::Spacing();
-    ImGui::TextDisabled("GRÁFICOS");
+    ImGui::TextDisabled("%s", menuText("GRÁFICOS"));
     ImGui::SetNextItemWidth(-1.0f);
-    if (ImGui::SliderFloat("##gamma", &m_menuGamma, 0.8f, 1.6f, "Gama %.2f"))
+    if (ImGui::SliderFloat("##gamma", &m_menuGamma, 0.8f, 1.6f, menuText("Gama %.2f")))
     {
         runtime.gs().setNativeOption("gamma", m_menuGamma);
         char v[16];
@@ -2366,14 +2472,14 @@ bool PS2DebugPanel::drawMainPage(PS2Runtime &runtime, float scale)
         writeLauncherVideoKey("gamma", v);
     }
     ImGui::SetNextItemWidth(-1.0f);
-    if (ImGui::SliderFloat("##brightness", &m_menuBrightness, 0.5f, 1.5f, "Brilho %.2f"))
+    if (ImGui::SliderFloat("##brightness", &m_menuBrightness, 0.5f, 1.5f, menuText("Brilho %.2f")))
         runtime.gs().setNativeOption("brightness", m_menuBrightness);
     // Modern effects: each one can be switched off, the original look is the default.
-    bool sharpenChanged = ImGui::Checkbox("Nitidez", &m_menuSharpenOn);
+    bool sharpenChanged = ImGui::Checkbox(menuText("Nitidez"), &m_menuSharpenOn);
     if (m_menuSharpenOn)
     {
         ImGui::SetNextItemWidth(-1.0f);
-        sharpenChanged |= ImGui::SliderFloat("##sharpen", &m_menuSharpen, 0.05f, 1.0f, "Intensidade %.2f");
+        sharpenChanged |= ImGui::SliderFloat("##sharpen", &m_menuSharpen, 0.05f, 1.0f, menuText("Intensidade %.2f"));
     }
     if (sharpenChanged)
     {
@@ -2383,11 +2489,11 @@ bool PS2DebugPanel::drawMainPage(PS2Runtime &runtime, float scale)
         writeLauncherVideoKey("sharpen", v);
         writeLauncherVideoKey("sharpen_on", m_menuSharpenOn ? "1" : "0");
     }
-    bool aoChanged = ImGui::Checkbox("Oclusão de ambiente", &m_menuAoOn);
+    bool aoChanged = ImGui::Checkbox(menuText("Oclusão de ambiente"), &m_menuAoOn);
     if (m_menuAoOn)
     {
         ImGui::SetNextItemWidth(-1.0f);
-        aoChanged |= ImGui::SliderFloat("##ao", &m_menuAo, 0.05f, 1.0f, "Intensidade %.2f");
+        aoChanged |= ImGui::SliderFloat("##ao", &m_menuAo, 0.05f, 1.0f, menuText("Intensidade %.2f"));
     }
     if (aoChanged)
     {
@@ -2397,11 +2503,11 @@ bool PS2DebugPanel::drawMainPage(PS2Runtime &runtime, float scale)
         writeLauncherVideoKey("ao", v);
         writeLauncherVideoKey("ao_on", m_menuAoOn ? "1" : "0");
     }
-    bool softChanged = ImGui::Checkbox("Sombras suaves", &m_menuSoftOn);
+    bool softChanged = ImGui::Checkbox(menuText("Sombras suaves"), &m_menuSoftOn);
     if (m_menuSoftOn)
     {
         ImGui::SetNextItemWidth(-1.0f);
-        softChanged |= ImGui::SliderFloat("##soft", &m_menuSoft, 0.05f, 1.0f, "Suavidade %.2f");
+        softChanged |= ImGui::SliderFloat("##soft", &m_menuSoft, 0.05f, 1.0f, menuText("Suavidade %.2f"));
     }
     if (softChanged)
     {
@@ -2411,7 +2517,7 @@ bool PS2DebugPanel::drawMainPage(PS2Runtime &runtime, float scale)
         writeLauncherVideoKey("soft_shadows", v);
         writeLauncherVideoKey("soft_shadows_on", m_menuSoftOn ? "1" : "0");
     }
-    static const char *aaModes[] = {"Suavizar bordas: desligado", "Suavizar bordas: FXAA", "Suavizar bordas: SMAA"};
+    static const char *aaModes[] = {menuText("Suavizar bordas: desligado"), menuText("Suavizar bordas: FXAA"), menuText("Suavizar bordas: SMAA")};
     ImGui::SetNextItemWidth(-1.0f);
     if (ImGui::Combo("##aa", &m_menuAa, aaModes, 3))
     {
@@ -2419,17 +2525,29 @@ bool PS2DebugPanel::drawMainPage(PS2Runtime &runtime, float scale)
         runtime.gs().setNativeOption("smaa", m_menuAa == 2 ? 1.0f : 0.0f);
         writeLauncherVideoKey("aa", std::to_string(m_menuAa));
     }
-    static const char *scales[] = {"(sem mudança)", "1x", "2x", "3x", "4x", "5x", "6x"};
+    static const int startScale = m_menuScale;
+    char scaleLabel[64];
+    const auto labelScale = [&scaleLabel](int value) { std::snprintf(scaleLabel, sizeof scaleLabel, menuText("Resolução interna: %dx"), value); return scaleLabel; };
     ImGui::SetNextItemWidth(-1.0f);
-    if (ImGui::Combo("##scale", &m_menuScale, scales, IM_ARRAYSIZE(scales)) && m_menuScale > 0)
-        writeLauncherVideoKey("internal_scale", std::to_string(m_menuScale));
-    ImGui::TextDisabled(m_menuScale > 0 ? "Resolução interna: vale ao abrir o jogo de novo" : "Resolução interna");
+    if (ImGui::BeginCombo("##scale", labelScale(m_menuScale)))
+    {
+        for (int value = 1; value <= 6; ++value)
+            if (ImGui::Selectable(labelScale(value), value == m_menuScale))
+            {
+                m_menuScale = value;
+                writeLauncherVideoKey("internal_scale", std::to_string(value));
+            }
+        ImGui::EndCombo();
+    }
+    if (m_menuScale != startScale)
+        menuHelp(menuText("A nova resolução vale ao abrir o jogo de novo."), scale);
     ImGui::Spacing();
     ImGui::Separator();
     ImGui::PushStyleColor(ImGuiCol_Button, {0.55f, 0.12f, 0.1f, 1.0f});
-    if (ImGui::Button("Fechar o jogo", button))
+    if (ImGui::Button(menuText("Fechar o jogo"), button))
         keepRunning = false;
     ImGui::PopStyleColor();
+    menuHelp(menuText("ESC volta ao jogo"), scale);
     return keepRunning;
 #else
     (void)runtime;
@@ -2442,20 +2560,25 @@ bool PS2DebugPanel::drawMenu(PS2Runtime &runtime)
 {
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
     bool keepRunning = true;
+    ImFont *const font = menuFont(); // loaded outside a frame
     rlImGuiBegin();
     const ImVec2 screen = ImGui::GetIO().DisplaySize;
-    const float k = std::max(1.0f, screen.y / 540.0f); // the default font is small on large windows
+    const float k = std::max(1.0f, screen.y / 540.0f);
+    const ImGuiStyle previousStyle = ImGui::GetStyle(); // the F1 panel keeps its own
+    applyMenuStyle(k);
+    ImGui::PushFont(font, kMenuFontSize * k);
     ImGui::GetBackgroundDrawList()->AddRectFilled({0, 0}, screen, IM_COL32(0, 0, 0, 200));
     ImGui::SetNextWindowPos({screen.x * 0.5f, screen.y * 0.5f}, ImGuiCond_Always, {0.5f, 0.5f});
     ImGui::SetNextWindowSize({360.0f * k, 0.0f}, ImGuiCond_Always);
     ImGui::SetNextWindowSizeConstraints({0.0f, 0.0f}, {screen.x, screen.y}); // the mouse wheel reaches what does not fit
     ImGui::Begin("##menu", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
-    ImGui::SetWindowFontScale(k * 1.15f);
     if (m_menuCheats)
         drawCheatsPage(runtime, k);
     else
         keepRunning = drawMainPage(runtime, k);
     ImGui::End();
+    ImGui::PopFont();
+    ImGui::GetStyle() = previousStyle;
     rlImGuiEnd();
     if (m_menuTestShot)
     {

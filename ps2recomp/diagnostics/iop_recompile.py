@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Generates the statically recompiled IOP module code for the runtime (native C++, no interpreter).
 
-usage: iop_recompile.py OUT.inc iop-<base>-<hash>.bin ...
+usage: iop_recompile.py OUT.inc MODULE...
 
-Inputs are the relocated text of each IRX module as the runner saves it with
-PS2X_IOP_RECOMP_CAPTURE=<dir> (name: iop-<load address>-<FNV-1a 64 of the bytes>.bin). They contain
-game code: keep them and the generated file local, never commit them.
+Each MODULE is one of:
+  NAME.IRX@<base>          the module at that load address (hex); its code is only used there
+  NAME.IRX                 the module at any load address: its code works out the address it runs at (Place)
+  iop-<base>-<hash>.bin    relocated text saved by the runner with PS2X_IOP_RECOMP_CAPTURE=<dir> (name: load
+                           address and FNV-1a 64 of the bytes); same result as NAME.IRX@<base>
+They contain game code: keep them and the generated file local, never commit them.
 
 Each module becomes one C++ function per basic block, operating directly on the guest registers, and a table with
 one entry per instruction word that points at the block starting there (findRecompiledModule()).
@@ -29,6 +32,124 @@ MAX_BLOCK = 64
 
 def sx16(v):
     return v - 0x10000 if v & 0x8000 else v
+
+def load_irx(path):
+    """An IRX as the runtime's loader (iop_module_loader.cpp) lays it out at address 0: its text and the words of it
+    that depend on the load address, {word index: (kind, value)}. kind 'word' (R_MIPS_32), 'jump' (R_MIPS_26: target),
+    'hi' / 'lo' (R_MIPS_HI16 / LO16: the full address)."""
+    image = open(path, 'rb').read()
+    kind, machine = struct.unpack_from('<HH', image, 16)
+    phoff, shoff = struct.unpack_from('<II', image, 28)
+    phentsize, phnum, shentsize, shnum = struct.unpack_from('<4H', image, 42)
+    if image[:4] != b'\x7fELF' or machine != 8 or kind not in (0xFF80, 0xFF81):
+        raise SystemExit('%s: not a relocatable IRX' % path)
+    segments = [struct.unpack_from('<8I', image, phoff + i * phentsize) for i in range(phnum)]
+    segments = [s for s in segments if s[0] == 1 and s[5]]
+    module_info = [struct.unpack_from('<8I', image, phoff + i * phentsize) for i in range(phnum)]
+    module_info = [s for s in module_info if s[0] == 0x70000080 and s[4] >= 16]
+    if len(module_info) != 1 or len(segments) != 1 or segments[0][2] != 0:
+        raise SystemExit('%s: expected one module header and one segment at address 0' % path)
+    memory = bytearray(image[segments[0][1]:segments[0][1] + segments[0][4]])
+    sections = [struct.unpack_from('<10I', image, shoff + i * shentsize) for i in range(shnum)]
+    relocations, pending = {}, []
+    for section in sections:
+        if section[1] == 4:
+            raise SystemExit('%s: relocations with addends are not handled' % path)
+        if section[1] != 9:
+            continue
+        for at in range(section[4], section[4] + section[5], 8):
+            place, info = struct.unpack_from('<II', image, at)
+            if info >> 8 or place & 3:
+                raise SystemExit('%s: unexpected relocation at %x' % (path, place))
+            word, = struct.unpack_from('<I', memory, place)
+            how = info & 0xFF
+            if how in (2, 3):
+                relocations[place // 4] = ('word', word)
+            elif how == 4:
+                relocations[place // 4] = ('jump', (word & 0x03FFFFFF) << 2)
+            elif how == 5:
+                pending.append((place, word))
+            elif how == 6:
+                for hi_place, hi_word in pending:
+                    full = (((hi_word & 0xFFFF) << 16) + sx16(word & 0xFFFF)) & 0xFFFFFFFF
+                    relocations[hi_place // 4] = ('hi', full)
+                pending = []
+                relocations[place // 4] = ('lo', word & 0xFFFF)
+            elif how:
+                raise SystemExit('%s: relocation type %d is not handled' % (path, how))
+    if pending:
+        raise SystemExit('%s: HI16 relocation without its LO16' % path)
+    size = struct.unpack_from('<I', image, module_info[0][1] + 12)[0] & ~3
+    return list(struct.unpack_from('<%dI' % (size // 4), memory)), {i: r for i, r in relocations.items() if i < size // 4}
+
+def relocated_word(word, relocation, base):
+    kind, value = relocation
+    if kind == 'word':
+        return (value + base) & 0xFFFFFFFF
+    if kind == 'jump':
+        return (word & 0xFC000000) | (((value + base) >> 2) & 0x03FFFFFF)
+    if kind == 'hi':
+        return (word & 0xFFFF0000) | (((value + base + 0x8000) >> 16) & 0xFFFF)
+    return (word & 0xFFFF0000) | ((value + base) & 0xFFFF)
+
+def text_hash(data):
+    """FNV-1a 64, as recompiledTextHash() in the runtime."""
+    value = 14695981039346656037
+    for byte in data:
+        value = ((value ^ byte) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return value
+
+class Place:
+    """Where a module's code runs: addresses as C++ expressions. A fixed module has constants; a relocatable one has
+    them relative to `base`, the load address, which every block works out from its own cpu.pc at entry."""
+    def __init__(self, relocations=None):
+        self.relocatable = relocations is not None
+        self.relocations = relocations or {}
+
+    def code(self, address):
+        return '(base + 0x%xu)' % address if self.relocatable else '0x%08xu' % address
+
+    def signed(self, index, simm):
+        """The sign-extended immediate of an instruction."""
+        if index not in self.relocations:
+            return '0x%08xu' % (simm & 0xFFFFFFFF)
+        return 'uint32_t(int32_t(int16_t(base + 0x%xu)))' % self.expect(index, 'lo')
+
+    def unsigned(self, index, imm):
+        if index not in self.relocations:
+            return '0x%xu' % imm
+        return '((base + 0x%xu) & 0xFFFFu)' % self.expect(index, 'lo')
+
+    def upper(self, index, imm):
+        if index not in self.relocations:
+            return '0x%08xu' % (imm << 16)
+        return '((base + 0x%xu) & 0xFFFF0000u)' % ((self.expect(index, 'hi') + 0x8000) & 0xFFFFFFFF)
+
+    def word(self, index, word):
+        """The instruction word as it is in memory."""
+        if index not in self.relocations:
+            return '0x%08xu' % word
+        kind, value = self.relocations[index]
+        return 'relocatedWord(0x%08xu, %du, 0x%xu, base)' % (word, RELOCATION_KINDS.index(kind), value)
+
+    def expect(self, index, kind):
+        found, value = self.relocations[index]
+        if found != kind:
+            raise SystemExit('word %x: relocation %s where %s was expected' % (index * 4, found, kind))
+        return value
+
+RELOCATION_KINDS = ('word', 'jump', 'hi', 'lo')
+
+def check_relocations(name, words, relocations):
+    """Every relocated instruction is of a form emit_instruction() handles, and every jump is relocated."""
+    allowed = {'jump': (2, 3), 'hi': (0x0F,),
+               'lo': (0x09, 0x0D, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x28, 0x29, 0x2A, 0x2B, 0x2E)}
+    for index, (kind, value) in relocations.items():
+        if words[index] >> 26 not in allowed.get(kind, ()):
+            raise SystemExit('%s+%x: relocation %s on %08x is not handled' % (name, index * 4, kind, words[index]))
+    for index, word in enumerate(words):
+        if word >> 26 in (2, 3) and index not in relocations:
+            raise SystemExit('%s+%x: jump to a fixed address' % (name, index * 4))
 
 def fields(w):
     return dict(op=w >> 26, rs=(w >> 21) & 31, rt=(w >> 16) & 31, rd=(w >> 11) & 31, sa=(w >> 6) & 31,
@@ -76,7 +197,7 @@ class Emitter:
     def out(self, s):
         self.lines.append('        ' + s)
 
-def emit_instruction(em, w, pc, index, delay, prev_load, first, branch_target_expr):
+def emit_instruction(em, place, at, w, pc, index, delay, prev_load, first, branch_target_expr):
     """Returns (written_reg, new_load or None, branch info or None, exception_exit_code_lines_used)."""
     f = fields(w)
     op, rs, rt, rd, sa, fn, imm, simm = f['op'], f['rs'], f['rt'], f['rd'], f['sa'], f['fn'], f['imm'], f['simm']
@@ -88,9 +209,9 @@ def emit_instruction(em, w, pc, index, delay, prev_load, first, branch_target_ex
     def exc(code, bad=None):
         # Exception: the pending load is dropped, nothing of this instruction is written.
         b = ', %s' % bad if bad else ''
-        return ('{ impl.recompiledRetire(%d); cpu.pc = 0x%08xu; cpu.branchPending = false; '
-                'impl.cpuCore.raiseException(cpu, %du, 0x%08xu, %s%s); return true; }'
-                % (index + 1, pc, code, pc, delay, b))
+        return ('{ impl.recompiledRetire(%d); cpu.pc = %s; cpu.branchPending = false; '
+                'impl.cpuCore.raiseException(cpu, %du, %s, %s%s); return true; }'
+                % (index + 1, place.code(pc), code, place.code(pc), delay, b))
 
     def write(reg, expr):
         nonlocal written
@@ -107,7 +228,7 @@ def emit_instruction(em, w, pc, index, delay, prev_load, first, branch_target_ex
             return '((inLoad && inReg == %du) ? inValue : %s)' % (reg, R(reg))
         return R(reg)
 
-    addr = lambda: '(%s + 0x%08xu)' % (R(rs), simm & 0xFFFFFFFF)
+    addr = lambda: '(%s + %s)' % (R(rs), place.signed(at, simm))
 
     if op == 0:
         if fn == 0x00: write(rd, '%s << %d' % (R(rt), sa))
@@ -118,12 +239,12 @@ def emit_instruction(em, w, pc, index, delay, prev_load, first, branch_target_ex
         elif fn == 0x07: write(rd, 'uint32_t(int32_t(%s) >> (%s & 31u))' % (R(rt), R(rs)))
         elif fn == 0x08:
             t = em.var('tgt'); out('const uint32_t %s = %s;' % (t, R(rs)))
-            branch = ('jump', t)
+            branch = ('jump', t, None)
         elif fn == 0x09:
             # The interpreter writes the link register first and then reads the target (rs == rd gets pc + 8).
-            write(rd if rd else 31, '0x%08xu' % (pc + 8))
+            write(rd if rd else 31, place.code(pc + 8))
             t = em.var('tgt'); out('const uint32_t %s = %s;' % (t, R(rs)))
-            branch = ('jump', t)
+            branch = ('jump', t, None)
         elif fn == 0x0C: out(exc(8)); return written, None, ('exit', None)
         elif fn == 0x0D: out(exc(9)); return written, None, ('exit', None)
         elif fn == 0x10: write(rd, 'cpu.hi')
@@ -160,12 +281,13 @@ def emit_instruction(em, w, pc, index, delay, prev_load, first, branch_target_ex
         cond = 'int32_t(%s) < 0' % R(rs) if rt in (0x00, 0x10) else 'int32_t(%s) >= 0' % R(rs)
         out('const bool %s = %s;' % (c, cond))
         if rt in (0x10, 0x11):
-            write(31, '0x%08xu' % (pc + 8))
+            write(31, place.code(pc + 8))
         branch = ('cond', c, pc + 4 + (simm << 2))
     elif op in (2, 3):
         if op == 3:
-            write(31, '0x%08xu' % (pc + 8))
-        branch = ('jump', '0x%08xu' % (((pc + 4) & 0xF0000000) | ((w & 0x03FFFFFF) << 2)))
+            write(31, place.code(pc + 8))
+        target = static_target(w, pc)
+        branch = ('jump', place.code(target), target)
     elif op in (4, 5, 6, 7):
         c = em.var('take')
         cond = {4: '%s == %s' % (R(rs), R(rt)), 5: '%s != %s' % (R(rs), R(rt)),
@@ -177,13 +299,13 @@ def emit_instruction(em, w, pc, index, delay, prev_load, first, branch_target_ex
         out('const int64_t %s = int64_t(int32_t(%s)) + int64_t(%d);' % (v, R(rs), simm))
         out('if (%s != int64_t(int32_t(%s))) %s' % (v, v, exc(12)))
         write(rt, 'uint32_t(int32_t(%s))' % v)
-    elif op == 0x09: write(rt, '%s + 0x%08xu' % (R(rs), simm & 0xFFFFFFFF))
+    elif op == 0x09: write(rt, '%s + %s' % (R(rs), place.signed(at, simm)))
     elif op == 0x0A: write(rt, '(int32_t(%s) < %d ? 1u : 0u)' % (R(rs), simm))
     elif op == 0x0B: write(rt, '(%s < 0x%08xu ? 1u : 0u)' % (R(rs), simm & 0xFFFFFFFF))
     elif op == 0x0C: write(rt, '%s & 0x%xu' % (R(rs), imm))
-    elif op == 0x0D: write(rt, '%s | 0x%xu' % (R(rs), imm))
+    elif op == 0x0D: write(rt, '%s | %s' % (R(rs), place.unsigned(at, imm)))
     elif op == 0x0E: write(rt, '%s ^ 0x%xu' % (R(rs), imm))
-    elif op == 0x0F: write(rt, '0x%08xu' % (imm << 16))
+    elif op == 0x0F: write(rt, place.upper(at, imm))
     elif op == 0x10:
         if rs == 0x00:
             v = em.var('ld'); out('const uint32_t %s = cpu.cop0[%d];' % (v, rd))
@@ -253,20 +375,23 @@ def commit(em, prev_load, written, first):
     if prev_load is not None and prev_load[0] != written:
         em.out('r[%d] = %s;' % (prev_load[0], prev_load[1]))
 
-def exit_to(target_expr, known, blocks_by_pc, stubs):
+def exit_to(place, known, blocks_by_pc, stubs):
     """Code that continues at a target: the next block directly (a tail call), an import stub through the kernel
     call, or back to the dispatcher."""
     if known is not None and known in blocks_by_pc:
         return 'IOP_TAIL return %s(impl, cpu, start, budget);' % blocks_by_pc[known]
     if known is not None and known in stubs:
-        return 'return impl.callImportStub(cpu, 0x%08xu);' % known
+        return 'return impl.callImportStub(cpu, %s);' % place.code(known)
     return 'return true;'
 
-def generate_block(fn, base, words, body, next_pc, blocks_by_pc, stubs):
+def generate_block(fn, place, base, words, body, next_pc, blocks_by_pc, stubs):
     lines = ['    static bool %s(Impl &impl, CpuState &cpu, const uint64_t start, const uint32_t budget)' % fn, '    {']
     first_pc = base + body[0] * 4
     lines.append('        if (cpu.stopped || cpu.yielded || cpu.branchPending || impl.totalInstructions - start >= budget) return false;')
-    lines.append('        if (impl.ld32(0x%08xu) != 0x%08xu || impl.spinYieldPc == 0x%08xu) return false;' % (first_pc, words[body[0]], first_pc))
+    if place.relocatable:
+        lines.append('        const uint32_t base = cpu.pc - 0x%xu; (void)base;' % first_pc)
+    lines.append('        if (impl.ld32(%s) != %s || impl.spinYieldPc == %s) return false;'
+                 % (place.code(first_pc), place.word(body[0], words[body[0]]), place.code(first_pc)))
     lines.append('        if (impl.checkInterrupt(cpu)) return true;')
     lines.append('        uint32_t *const r = cpu.gpr.data();')
     lines.append('        const bool inLoad = cpu.pendingLoad; const uint32_t inReg = cpu.pendingLoadReg, inValue = cpu.pendingLoadValue; (void)inValue;')
@@ -277,13 +402,13 @@ def generate_block(fn, base, words, body, next_pc, blocks_by_pc, stubs):
     while k < len(body):
         i = body[k]; pc = base + i * 4; w = words[i]
         em.out('// %08x: %08x' % (pc, w))
-        written, load, branch = emit_instruction(em, w, pc, k, 'false', prev_load, k == 0, None)
+        written, load, branch = emit_instruction(em, place, i, w, pc, k, 'false', prev_load, k == 0, None)
         if branch is not None and branch[0] == 'exit':
             break  # exception always raised (SYSCALL, BREAK, reserved)
         commit(em, prev_load, written, k == 0)
         prev_load = load
         if branch is not None and branch[0] == 'end':
-            em.out('impl.recompiledRetire(%d); cpu.pc = 0x%08xu; cpu.branchPending = false; %s' % (k + 1, pc + 4, exit_to(None, pc + 4, blocks_by_pc, stubs)))
+            em.out('impl.recompiledRetire(%d); cpu.pc = %s; cpu.branchPending = false; %s' % (k + 1, place.code(pc + 4), exit_to(place, pc + 4, blocks_by_pc, stubs)))
             break
         if branch is not None:
             # Delay slot, then leave.
@@ -292,7 +417,7 @@ def generate_block(fn, base, words, body, next_pc, blocks_by_pc, stubs):
             em.out('// %08x: %08x (delay slot)' % (dpc, dw))
             # A delay slot counts as one (for an exception's EPC) only when the branch is taken, as in the interpreter.
             delay_expr = branch[1] if branch[0] == 'cond' else 'true'
-            dwritten, dload, dbranch = emit_instruction(em, dw, dpc, k, delay_expr, prev_load, False, None)
+            dwritten, dload, dbranch = emit_instruction(em, place, j, dw, dpc, k, delay_expr, prev_load, False, None)
             if dbranch is not None and dbranch[0] == 'exit':
                 break
             commit(em, prev_load, dwritten, False)
@@ -300,34 +425,76 @@ def generate_block(fn, base, words, body, next_pc, blocks_by_pc, stubs):
                 em.out('cpu.pendingLoad = true; cpu.pendingLoadReg = %du; cpu.pendingLoadValue = %s;' % dload)
             em.out('cpu.branchPending = false; impl.recompiledRetire(%d);' % (k + 1))
             if branch[0] == 'cond':
-                em.out('if (%s) { cpu.pc = 0x%08xu; %s }' % (branch[1], branch[2], exit_to(None, branch[2], blocks_by_pc, stubs)))
-                em.out('cpu.pc = 0x%08xu; %s' % (dpc + 4, exit_to(None, dpc + 4, blocks_by_pc, stubs)))
+                em.out('if (%s) { cpu.pc = %s; %s }' % (branch[1], place.code(branch[2]), exit_to(place, branch[2], blocks_by_pc, stubs)))
+                em.out('cpu.pc = %s; %s' % (place.code(dpc + 4), exit_to(place, dpc + 4, blocks_by_pc, stubs)))
             else:
-                known = int(branch[1][2:-1], 16) if branch[1].startswith('0x') else None
-                em.out('cpu.pc = %s; %s' % (branch[1], exit_to(None, known, blocks_by_pc, stubs)))
+                em.out('cpu.pc = %s; %s' % (branch[1], exit_to(place, branch[2], blocks_by_pc, stubs)))
             break
         k += 1
     else:
         if prev_load is not None:
             em.out('cpu.pendingLoad = true; cpu.pendingLoadReg = %du; cpu.pendingLoadValue = %s;' % prev_load)
-        em.out('cpu.pc = 0x%08xu; cpu.branchPending = false; impl.recompiledRetire(%d); %s' % (next_pc, len(body), exit_to(None, next_pc, blocks_by_pc, stubs)))
+        em.out('cpu.pc = %s; cpu.branchPending = false; impl.recompiledRetire(%d); %s' % (place.code(next_pc), len(body), exit_to(place, next_pc, blocks_by_pc, stubs)))
     lines += ['        return true; // after an exception that is always raised', '    }', '']
     return '\n'.join(lines)
+
+def read_module(path):
+    """(load address, text hash, words, relocations or None) of one input; the address and hash of a relocatable
+    module are those of its text at address 0."""
+    name = os.path.basename(path)
+    if '.IRX' in name.upper():
+        path, at, base = path.partition('@')
+        words, relocations = load_irx(path)
+        base = int(base, 16) if at else 0
+        for index, relocation in relocations.items():
+            words[index] = relocated_word(words[index], relocation, base)
+        digest = '%016x' % text_hash(struct.pack('<%dI' % len(words), *words))
+        if at:
+            return base, digest, words, None
+        check_relocations(name, words, relocations)
+        return base, digest, words, relocations
+    parts = name[:-4].split('-')
+    if len(parts) != 3 or parts[0] != 'iop':
+        print('skip %s: unexpected name' % name, file=sys.stderr)
+        return None
+    data = open(path, 'rb').read()
+    count = len(data) // 4
+    return int(parts[1], 16), parts[2], list(struct.unpack('<%dI' % count, data[:count * 4])), None
+
+RELOCATION_SUPPORT = '''
+    // A word of a relocatable module's text that depends on the load address (kind: 1 jump target, 2 LUI, 3 low half).
+    struct RecompiledRelocation { uint32_t at, kind, value; };
+    static uint32_t relocatedWord(uint32_t word, uint32_t kind, uint32_t value, uint32_t base)
+    {
+        if (kind == 1u) return (word & 0xFC000000u) | (((value + base) >> 2) & 0x03FFFFFFu);
+        if (kind == 2u) return (word & 0xFFFF0000u) | ((value + base + 0x8000u) >> 16);
+        return (word & 0xFFFF0000u) | ((value + base) & 0xFFFFu);
+    }
+    // Whether the text at `base` is the module with this hash at address 0: each relocated word must be exactly what
+    // the loader writes for this base, and the text with those words taken back to address 0 must have the hash.
+    template <size_t N>
+    static bool isRelocatedModule(const RecompiledRelocation (&relocations)[N], uint32_t base, std::vector<uint8_t> text, uint64_t hash)
+    {
+        for (const RecompiledRelocation &relocation : relocations)
+        {
+            uint32_t word = 0u;
+            std::memcpy(&word, text.data() + relocation.at, sizeof(word));
+            if (word != relocatedWord(word, relocation.kind, relocation.value, base)) return false;
+            word = relocatedWord(word, relocation.kind, relocation.value, 0u);
+            std::memcpy(text.data() + relocation.at, &word, sizeof(word));
+        }
+        return recompiledTextHash(text.data(), text.size()) == hash;
+    }
+'''
 
 def main():
     out_path, paths = sys.argv[1], sys.argv[2:]
     functions, tables, finders, total, block_total = [], [], [], 0, 0
-    for path in sorted(paths):
-        name = os.path.basename(path)
-        parts = name[:-4].split('-')
-        if len(parts) != 3 or parts[0] != 'iop':
-            print('skip %s: unexpected name' % name, file=sys.stderr)
-            continue
-        base, digest = int(parts[1], 16), parts[2]
-        data = open(path, 'rb').read()
-        size = len(data) & ~3
-        count = size // 4
-        words = struct.unpack('<%dI' % count, data[:size])
+    modules = [module for module in map(read_module, paths) if module is not None]
+    for base, digest, words, relocations in sorted(modules, key=lambda module: (module[3] is not None, module[0])):
+        place = Place(relocations)
+        count = len(words)
+        size = count * 4
         def is_stub(index):
             return (words[index] == 0x03E00008 and index + 1 < count
                     and (words[index + 1] & 0xFFFF0000) == 0x24000000)
@@ -351,7 +518,7 @@ def main():
                     at += 1
                 if at < count:
                     leaders.add(at)
-            if (word >> 26) == 0x0F:  # lui rt, hi
+            if (word >> 26) == 0x0F and (relocations is None or index in relocations):  # lui rt, hi
                 rt, hi = (word >> 16) & 31, (word & 0xFFFF) << 16
                 for at in range(index + 1, min(index + 8, count)):
                     w2 = words[at]
@@ -401,24 +568,33 @@ def main():
         blocks_by_pc = {base + i * 4: n for i, n in enumerate(starts) if n}
         stubs = {base + i * 4 for i in range(count) if is_stub(i)}
         for fn, body, next_pc in module_blocks:
-            functions.append(generate_block(fn, base, words, body, next_pc, blocks_by_pc, stubs))
+            functions.append(generate_block(fn, place, base, words, body, next_pc, blocks_by_pc, stubs))
         table = 'iop_%s_blocks' % digest
         tables.append('    static const RecompiledBlock *%s()\n    {\n        static const RecompiledBlock blocks[] = {\n%s        };\n        return blocks;\n    }\n'
                       % (table, ''.join('            %s,\n' % ('&' + s if s else 'nullptr') for s in starts)))
+        if relocations is not None:
+            tables.append('    static constexpr RecompiledRelocation iop_%s_relocations[] = {\n%s    };\n'
+                          % (digest, ''.join('        {0x%xu, %du, 0x%xu},\n' % (index * 4, RELOCATION_KINDS.index(kind), value)
+                                             for index, (kind, value) in sorted(relocations.items()))))
+            finders.append('        if (textSize == 0x%xu && isRelocatedModule(iop_%s_relocations, base, text, 0x%sull))\n            return %s();\n'
+                           % (size, digest, digest, table))
+            continue
         finders.append('        if (base == 0x%08xu && textSize == 0x%xu && hash == 0x%sull)\n            return %s();\n' % (base, size, digest, table))
     with open(out_path, 'w') as out:
         out.write('// Generated by ps2recomp/diagnostics/iop_recompile.py from captured IRX module text. Do not edit.\n')
-        out.write('// %d modules, %d basic blocks, %d instructions, native code. Included inside IopEmulator::Impl.\n\n' % (len(tables), block_total, total))
+        out.write('// %d modules, %d basic blocks, %d instructions, native code. Included inside IopEmulator::Impl.\n\n' % (len(modules), block_total, total))
         out.write('#define PS2X_IOP_RECOMPILED_NATIVE 1\n')
         out.write('// Blocks continue into the next one by a guaranteed tail call (no stack growth).\n')
         out.write('#if defined(__clang__)\n#define IOP_TAIL [[clang::musttail]]\n#else\n#define IOP_TAIL\n#endif\n')
+        if any(module[3] is not None for module in modules):
+            out.write(RELOCATION_SUPPORT)
         out.write('\n'.join(functions))
         out.write('\n')
         out.write('\n'.join(tables))
-        out.write('\n    static const RecompiledBlock *findRecompiledModule(uint32_t base, uint32_t textSize, uint64_t hash)\n    {\n')
+        out.write('\n    static const RecompiledBlock *findRecompiledModule(uint32_t base, const std::vector<uint8_t> &text, uint64_t hash)\n    {\n        const uint32_t textSize = uint32_t(text.size());\n')
         out.write(''.join(finders))
         out.write('        return nullptr;\n    }\n')
-    print('wrote %s: %d modules, %d basic blocks, %d instructions' % (out_path, len(tables), block_total, total))
+    print('wrote %s: %d modules, %d basic blocks, %d instructions' % (out_path, len(modules), block_total, total))
 
 if __name__ == '__main__':
     main()

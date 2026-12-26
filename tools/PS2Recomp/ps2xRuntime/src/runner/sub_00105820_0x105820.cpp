@@ -13,32 +13,31 @@
 
 // Function: sub_00105820
 // Address: 0x105820 - 0x105838
-void sub_00105820_0x105820(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {
+void sub_00105820_0x105820(uint8_t* __restrict rdram, R5900Context* __restrict ctx, PS2Runtime *runtime) {
+    PS2X_EE_FRAME;
 #ifdef PS2_FUNCTION_LOG_TRACKER
     PS_LOG_ENTRY("sub_00105820_0x105820");
 #endif
 
-    ctx->pc = 0x105820u;
+    PS2X_PC(0x105820u);
 
     // 0x105820: 0x8c820010  lw          $v0, 0x10($a0)
-    ctx->pc = 0x105820u;
+    PS2X_PC(0x105820u);
     SET_GPR_S32(ctx, 2, (int32_t)READ32(ADD32(GPR_U32(ctx, 4), 16)));
     // 0x105824: 0xac800014  sw          $zero, 0x14($a0)
-    ctx->pc = 0x105824u;
+    PS2X_PC(0x105824u);
     WRITE32(ADD32(GPR_U32(ctx, 4), 20), GPR_U32(ctx, 0));
     // 0x105828: 0x2442000c  addiu       $v0, $v0, 0xC
-    ctx->pc = 0x105828u;
+    PS2X_PC(0x105828u);
     SET_GPR_S32(ctx, 2, (int32_t)ADD32(GPR_U32(ctx, 2), 12));
     // 0x10582c: 0x3e00008  jr          $ra
-    ctx->pc = 0x10582Cu;
+    PS2X_PC(0x10582Cu);
     {
         const uint32_t jumpTarget = GPR_U32(ctx, 31);
-        ctx->pc = 0x105830u;
-        ctx->in_delay_slot = true;
-        ctx->branch_pc = 0x10582Cu;
+        PS2X_DELAY_BEGIN(0x105830u, 0x10582Cu);
         // 0x105830: 0xac820010  sw          $v0, 0x10($a0) (Delay Slot)
         WRITE32(ADD32(GPR_U32(ctx, 4), 16), GPR_U32(ctx, 2));
-        ctx->in_delay_slot = false;
+        PS2X_DELAY_END();
         ctx->pc = jumpTarget;
         #if defined(PS2X_STRICT_RETURN_DIAGNOSTICS) && PS2X_STRICT_RETURN_DIAGNOSTICS
         (void)runtime->dispatchGuestBranch(rdram, ctx, jumpTarget, 0x10582Cu, 0u, PS2Runtime::GuestBranchKind::Return, "JR $ra");
@@ -48,9 +47,9 @@ void sub_00105820_0x105820(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtim
         return;
         #endif
     }
-    ctx->pc = 0x105834u;
+    PS2X_PC(0x105834u);
     // 0x105834: 0x0  nop
-    ctx->pc = 0x105834u;
+    PS2X_PC(0x105834u);
     // NOP
-    ctx->pc = 0x105838u;
+    PS2X_PC_SYNC(0x105838u);
 }

@@ -1,3 +1,4 @@
+#include "ps2_audio_ring.h"
 #include "ps2_thread_cpu.h"
 #include "ps2_wait.h"
 #include <cfenv>
@@ -26,6 +27,8 @@
 
 #include <iostream>
 #include <condition_variable>
+#include <deque>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <atomic>
@@ -654,25 +657,52 @@ namespace
     }
 }
 
-// The SPU2's mix, played on the host. The IOP (its own thread or the game thread) writes 48 kHz stereo frames in
-// guest time into a single-producer/single-consumer ring; raylib's audio thread reads them. Guest time runs close to
-// real time, so the ring only absorbs jitter; spu2Consume() tracks the small rate difference. Above kHighFrames new
-// frames are dropped so latency cannot build up, and after running dry playback waits for kPrimeFrames. PS2X_SPU2_AUDIO=0 turns it off.
+// The SPU2's mix, played on the host: the IOP (its own thread or the game thread) writes it into the ring and raylib's
+// audio thread reads it (ps2_audio_ring.h). PS2X_SPU2_AUDIO=0 turns it off.
 namespace
 {
-    struct Spu2Ring
-    {
-        static constexpr uint32_t kFrames = 16384u; // power of two
-        static constexpr uint32_t kHighFrames = 6144u; // ~128 ms
-        static constexpr uint32_t kPrimeFrames = 2048u; // ~43 ms
-        static constexpr uint32_t kTargetFrames = 3072u; // ~64 ms
-        std::array<int16_t, 2 * kFrames> data{};
-        std::atomic<uint64_t> written{0}, read{0};
-        bool primed = false; // consumer side only
-        double fraction = 0.0; // consumer side: position between the next two frames
-    };
     Spu2Ring g_spu2Ring;
     AudioStream g_spu2Stream{};
+
+    // PS2X_SPU2_STATS=1: one line per second of guest audio with what the ring did, and the samples at the 16-bit limit.
+    void spu2Stats(const int16_t *frames, uint32_t count)
+    {
+        static const bool enabled = std::getenv("PS2X_SPU2_STATS") != nullptr;
+        if (!enabled)
+            return;
+        static const auto start = std::chrono::steady_clock::now();
+        static auto last = start, lastCall = start;
+        static uint32_t counted = 0, clipped = 0;
+        static double longest = 0.0;
+        const auto now = std::chrono::steady_clock::now();
+        longest = std::max(longest, std::chrono::duration<double, std::milli>(now - lastCall).count());
+        lastCall = now;
+        for (uint32_t i = 0; i < count * 2u; ++i)
+            clipped += frames[i] == 32767 || frames[i] == -32768;
+        if ((counted += count) < 48000u)
+            return;
+        Spu2Ring &r = g_spu2Ring;
+        std::fprintf(stderr, "[spu2-ring] t=%.2f rate=%d fill=%d lowest=%d dry=%u silent=%u dropped=%u skipped=%u clipped=%u longest gap=%.1f ms\n",
+                     std::chrono::duration<double>(now - start).count(),
+                     static_cast<int>(counted / std::chrono::duration<double>(now - last).count()),
+                     static_cast<int>(r.written.load() - r.read.load()), static_cast<int>(r.lowest.exchange(UINT32_MAX)),
+                     r.dry.exchange(0u), r.silent.exchange(0u), r.dropped.exchange(0u), r.skipped.exchange(0u), clipped, longest);
+        last = now;
+        counted = clipped = 0u;
+        longest = 0.0;
+    }
+
+    // PS2X_SPU2_RING_LOG=<file>: the order in which frames were produced and consumed, for spu2_ring_test.cpp.
+    void spu2RingLog(char side, uint32_t count)
+    {
+        static std::FILE *file = []() -> std::FILE *
+        {
+            const char *path = std::getenv("PS2X_SPU2_RING_LOG");
+            return path ? std::fopen(path, "wb") : nullptr;
+        }();
+        if (file)
+            std::fprintf(file, "%c%u\n", side, count);
+    }
 
     void spu2Produce(const int16_t *frames, uint32_t count)
     {
@@ -707,69 +737,37 @@ namespace
         }();
         if (raw)
             std::fwrite(frames, sizeof(int16_t) * 2u, count, raw);
-        Spu2Ring &r = g_spu2Ring;
-        const uint64_t w = r.written.load(std::memory_order_relaxed);
-        if (w - r.read.load(std::memory_order_acquire) + count > Spu2Ring::kHighFrames)
-            return;
-        for (uint32_t i = 0; i < count; ++i)
-        {
-            const uint32_t at = static_cast<uint32_t>((w + i) & (Spu2Ring::kFrames - 1u)) * 2u;
-            r.data[at] = frames[i * 2u];
-            r.data[at + 1u] = frames[i * 2u + 1u];
-        }
-        r.written.store(w + count, std::memory_order_release);
+        spu2Stats(frames, count);
+        spu2RingLog('P', count);
+        g_spu2Ring.produce(frames, count);
     }
 
     void spu2Consume(void *buffer, unsigned int count)
     {
-        // Guest audio runs at very nearly 48 kHz of real time (measured +0.4%), not exactly: the read speed follows
-        // the fill level (up to +-1%, linear interpolation between frames) so the ring settles at kTargetFrames
-        // instead of overflowing or running dry.
-        Spu2Ring &r = g_spu2Ring;
-        int16_t *out = static_cast<int16_t *>(buffer);
-        const uint64_t rd = r.read.load(std::memory_order_relaxed);
-        const uint64_t available = r.written.load(std::memory_order_acquire) - rd;
-        if (!r.primed && available >= Spu2Ring::kPrimeFrames)
-            r.primed = true;
-        if (!r.primed || available < 2u)
+        spu2RingLog('C', count);
+        g_spu2Ring.consume(static_cast<int16_t *>(buffer), count);
+    }
+
+    // PS2X_SPU2_AUDIO=sim: nothing is played; a thread takes 10 ms of the ring every 10 ms, as the host device does.
+    // PS2X_SPU2_DEVICE_WAV=<file> writes what the device would have received (48 kHz stereo 16-bit PCM, no header).
+    void startSpu2SimulatedDevice()
+    {
+        std::thread([]
         {
-            std::memset(out, 0, count * 2u * sizeof(int16_t));
-            r.primed = false;
-            return;
-        }
-        const double error = (static_cast<double>(available) - Spu2Ring::kTargetFrames) / Spu2Ring::kTargetFrames;
-        const double step = 1.0 + std::clamp(error * 0.02, -0.01, 0.01);
-        double pos = r.fraction;
-        unsigned int i = 0;
-        // Cubic (Catmull-Rom) interpolation over 4 frames: linear interpolation at a drifting fraction acts as a
-        // low-pass filter (-9 dB at 18 kHz halfway between frames) and dulled sharp sounds such as gunshots.
-        // The frame before the read position is kept in the ring (the read index lags one frame behind).
-        auto frame = [&](uint64_t index, uint32_t channel) {
-            return static_cast<double>(r.data[static_cast<uint32_t>(index & (Spu2Ring::kFrames - 1u)) * 2u + channel]);
-        };
-        for (; i < count; ++i)
-        {
-            const uint64_t whole = static_cast<uint64_t>(pos);
-            if (whole + 3u >= available)
-                break;
-            const double t = pos - static_cast<double>(whole);
-            for (uint32_t ch = 0; ch < 2u; ++ch)
+            constexpr unsigned int kPeriod = 480u;
+            const char *path = std::getenv("PS2X_SPU2_DEVICE_WAV");
+            std::FILE *file = path ? std::fopen(path, "wb") : nullptr;
+            std::array<int16_t, 2u * kPeriod> buffer{};
+            auto next = std::chrono::steady_clock::now();
+            for (;;)
             {
-                const double y0 = frame(rd + whole, ch), y1 = frame(rd + whole + 1u, ch);
-                const double y2 = frame(rd + whole + 2u, ch), y3 = frame(rd + whole + 3u, ch);
-                const double v = y1 + 0.5 * t * (y2 - y0 + t * (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3 + t * (3.0 * (y1 - y2) + y3 - y0)));
-                out[i * 2u + ch] = static_cast<int16_t>(std::clamp(v, -32768.0, 32767.0));
+                next += std::chrono::milliseconds(10);
+                std::this_thread::sleep_until(next);
+                spu2Consume(buffer.data(), kPeriod);
+                if (file)
+                    std::fwrite(buffer.data(), sizeof(buffer), 1, file);
             }
-            pos += step;
-        }
-        if (i < count)
-        {
-            std::memset(out + i * 2u, 0, (count - i) * 2u * sizeof(int16_t));
-            r.primed = false;
-        }
-        const uint64_t consumed = static_cast<uint64_t>(pos);
-        r.fraction = pos - static_cast<double>(consumed);
-        r.read.store(rd + consumed, std::memory_order_release);
+        }).detach();
     }
 }
 
@@ -777,6 +775,13 @@ void PS2Runtime::startSpu2AudioOutput()
 {
     if (const char *env = std::getenv("PS2X_SPU2_AUDIO"); env && env[0] == '0')
         return;
+    else if (env && std::strcmp(env, "sim") == 0)
+    {
+        startSpu2SimulatedDevice();
+        ps2x::iop::setSpu2OutputSink(spu2Produce);
+        std::cerr << "[spu2] simulated audio device, nothing is played" << std::endl;
+        return;
+    }
     SetAudioStreamBufferSizeDefault(1024);
     g_spu2Stream = LoadAudioStream(48000, 16, 2);
     if (!IsAudioStreamValid(g_spu2Stream))
@@ -905,8 +910,44 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
 std::atomic<bool> g_ps2xDebugUiWantsFrame{false};
 std::atomic<bool> g_ps2xDebugUiFrameActive{true};
 
+// Work the EE owes itself at a later point of its own clock (answers to long memory card requests, RPC.cpp). In the
+// order it was asked for; only the EE thread touches it.
+namespace
+{
+    struct LaterCall
+    {
+        uint64_t due;
+        std::function<void()> run;
+    };
+    std::deque<LaterCall> g_laterCalls;
+    uint64_t g_laterClock = 0u;
+
+    void runLaterCalls(uint64_t eeCycles)
+    {
+        g_laterClock += eeCycles;
+        while (!g_laterCalls.empty() && g_laterCalls.front().due <= g_laterClock)
+        {
+            const std::function<void()> run = std::move(g_laterCalls.front().run);
+            g_laterCalls.pop_front();
+            run();
+        }
+    }
+}
+
+bool ps2xEeCallsWaiting() noexcept
+{
+    return !g_laterCalls.empty();
+}
+
+void ps2xRunAfterEeCycles(uint64_t eeCycles, std::function<void()> run)
+{
+    const uint64_t last = g_laterCalls.empty() ? 0u : g_laterCalls.back().due;
+    g_laterCalls.push_back({std::max(last, g_laterClock + eeCycles), std::move(run)});
+}
+
 void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
 {
+    runLaterCalls(eeCycles);
     IopThread &worker = g_iopThread;
     if (!worker.started)
     {
@@ -1148,7 +1189,14 @@ bool PS2Runtime::initialize(const char *title)
         // PS2X_WINDOW_HIDDEN=1: unattended test runs (pad script + frame dump) keep the window
         // off screen and unfocused so they do not interrupt whoever is using the machine.
         static const bool hiddenWindow = [] { const char *v = std::getenv("PS2X_WINDOW_HIDDEN"); return v && v[0] == '1'; }();
-        SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_HIGHDPI |
+        // Not on Windows, where window sizes already are real pixels: with the display scaled above 100% raylib would
+        // enlarge the debug UI once more and push it off the centre.
+#if defined(_WIN32)
+        constexpr unsigned int highDpi = 0u;
+#else
+        constexpr unsigned int highDpi = FLAG_WINDOW_HIGHDPI;
+#endif
+        SetConfigFlags(FLAG_WINDOW_RESIZABLE | highDpi |
                        (hiddenWindow ? (FLAG_WINDOW_HIDDEN | FLAG_WINDOW_UNFOCUSED) : 0u));
         InitWindow(hostWindowWidth, hostWindowHeight, title);
         // Escape is a pad button (Circle); raylib's default would also quit on it.
@@ -1166,7 +1214,11 @@ bool PS2Runtime::initialize(const char *title)
             int w = 0, h = 0;
             if (std::sscanf(size, "%dx%d", &w, &h) == 2 && w >= 320 && h >= 240)
             {
+#if defined(_WIN32)
+                const Vector2 dpi{1.0f, 1.0f};
+#else
                 const Vector2 dpi = GetWindowScaleDPI();
+#endif
                 const float sx = dpi.x > 0.0f ? dpi.x : 1.0f, sy = dpi.y > 0.0f ? dpi.y : 1.0f;
                 const int ww = static_cast<int>(static_cast<float>(w) / sx), wh = static_cast<int>(static_cast<float>(h) / sy);
                 SetWindowSize(ww, wh);
@@ -1180,7 +1232,20 @@ bool PS2Runtime::initialize(const char *title)
             }
         }
         if (const char *fs = std::getenv("PS2X_FULLSCREEN"); fs && fs[0] == '1')
+        {
+#if defined(_WIN32)
+            // A borderless window covering its monitor, at the desktop's resolution. raylib's full screen (and its
+            // borderless mode too) is always on top and does not minimize: ALT-TAB gave the focus to a window that
+            // stayed behind the game. This one is an ordinary window. On Windows these sizes are real pixels.
+            const int monitor = GetCurrentMonitor();
+            const Vector2 origin = GetMonitorPosition(monitor);
+            SetWindowState(FLAG_WINDOW_UNDECORATED);
+            SetWindowPosition(static_cast<int>(origin.x), static_cast<int>(origin.y));
+            SetWindowSize(GetMonitorWidth(monitor), GetMonitorHeight(monitor));
+#else
             ToggleFullscreen();
+#endif
+        }
         // The native renderer draws straight into the window (a Metal layer on macOS, a Vulkan child window on Windows).
         if (std::getenv("PS2X_GS_NATIVE_PRESENT"))
         {
@@ -1884,11 +1949,21 @@ PS2X_DEFINE_SLOW_ACCESS(64, uint64_t, true)
 PS2X_DEFINE_SLOW_ACCESS(128, __m128i, true)
 #undef PS2X_DEFINE_SLOW_ACCESS
 
+// A guest loop that only waits (its address is the target of its backward branch), given by a game override with what
+// to do at its checkpoints: see ps2recomp/overrides/sho_frame_wait.cpp. The limit is the one the checkpoint ran into.
+uint32_t g_ps2xSpinLoopPc = 0u;
+uint64_t g_ps2xSpinLoopLimit = 0u;
+void (*g_ps2xSpinLoopHook)(PS2Runtime *, uint8_t *, R5900Context *, uint32_t, bool) = nullptr;
+
 bool ps2xEeCheckpointSlow(PS2Runtime *runtime, uint8_t *rdram, R5900Context *ctx, uint32_t cycles) noexcept
 {
-    (void)rdram;
-    (void)ctx;
-    return runtime->eeCheckpointDue(cycles);
+    const bool spinning = __builtin_expect(g_ps2xSpinLoopHook != nullptr && ctx->pc == g_ps2xSpinLoopPc, 0);
+    if (spinning)
+        g_ps2xSpinLoopLimit = runtime->eeSchedulerPtr()->fastLimitCycle();
+    const bool due = runtime->eeCheckpointDue(cycles);
+    if (spinning)
+        g_ps2xSpinLoopHook(runtime, rdram, ctx, cycles, due);
+    return due;
 }
 
 // Generated functions share one guest context across nested native calls. PC equality cannot distinguish a

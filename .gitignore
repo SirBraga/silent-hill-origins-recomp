@@ -44,3 +44,4 @@
 *.prev
 /patches/pre-*/
 /tools/loc/src/*.bin
+.arara/

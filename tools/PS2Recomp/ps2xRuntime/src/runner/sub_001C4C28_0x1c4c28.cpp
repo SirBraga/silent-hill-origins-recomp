@@ -13,7 +13,8 @@
 
 // Function: sub_001C4C28
 // Address: 0x1c4c28 - 0x1c4c48
-void sub_001C4C28_0x1c4c28(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {
+void sub_001C4C28_0x1c4c28(uint8_t* __restrict rdram, R5900Context* __restrict ctx, PS2Runtime *runtime) {
+    PS2X_EE_FRAME;
 #ifdef PS2_FUNCTION_LOG_TRACKER
     PS_LOG_ENTRY("sub_001C4C28_0x1c4c28");
 #endif
@@ -23,42 +24,38 @@ void sub_001C4C28_0x1c4c28(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtim
         default: break;
     }
 
-    ctx->pc = 0x1c4c28u;
+    PS2X_PC(0x1c4c28u);
 
     // 0x1c4c28: 0x27bdfff0  addiu       $sp, $sp, -0x10
-    ctx->pc = 0x1c4c28u;
+    PS2X_PC(0x1c4c28u);
     SET_GPR_S32(ctx, 29, (int32_t)ADD32(GPR_U32(ctx, 29), 4294967280));
     // 0x1c4c2c: 0xffbf0000  sd          $ra, 0x0($sp)
-    ctx->pc = 0x1c4c2cu;
+    PS2X_PC(0x1c4c2cu);
     WRITE64(ADD32(GPR_U32(ctx, 29), 0), GPR_U64(ctx, 31));
     // 0x1c4c30: 0xc0713a0  jal         func_1C4E80
-    ctx->pc = 0x1C4C30u;
+    PS2X_PC(0x1C4C30u);
     SET_GPR_U32(ctx, 31, 0x1C4C38u);
-    ctx->pc = 0x1C4C34u;
-    ctx->in_delay_slot = true;
-    ctx->branch_pc = 0x1C4C30u;
+    PS2X_DELAY_BEGIN(0x1C4C34u, 0x1C4C30u);
     // 0x1c4c34: 0x8c8502e8  lw          $a1, 0x2E8($a0) (Delay Slot)
     SET_GPR_S32(ctx, 5, (int32_t)READ32(ADD32(GPR_U32(ctx, 4), 744)));
-    ctx->in_delay_slot = false;
-    ctx->pc = 0x1C4E80u;
+    PS2X_DELAY_END();
+    PS2X_PC_SYNC(0x1C4E80u);
     if (!ps2xDirectCall(runtime, rdram, ctx, 0x1C4E80u, 0x1C4C30u, 0x1C4C38u)) {
         return;
     }
-    ctx->pc = 0x1C4C38u;
+    PS2X_PC(0x1C4C38u);
 label_1c4c38:
     // 0x1c4c38: 0xdfbf0000  ld          $ra, 0x0($sp)
-    ctx->pc = 0x1c4c38u;
+    PS2X_PC(0x1c4c38u);
     SET_GPR_U64(ctx, 31, READ64(ADD32(GPR_U32(ctx, 29), 0)));
     // 0x1c4c3c: 0x3e00008  jr          $ra
-    ctx->pc = 0x1C4C3Cu;
+    PS2X_PC(0x1C4C3Cu);
     {
         const uint32_t jumpTarget = GPR_U32(ctx, 31);
-        ctx->pc = 0x1C4C40u;
-        ctx->in_delay_slot = true;
-        ctx->branch_pc = 0x1C4C3Cu;
+        PS2X_DELAY_BEGIN(0x1C4C40u, 0x1C4C3Cu);
         // 0x1c4c40: 0x27bd0010  addiu       $sp, $sp, 0x10 (Delay Slot)
         SET_GPR_S32(ctx, 29, (int32_t)ADD32(GPR_U32(ctx, 29), 16));
-        ctx->in_delay_slot = false;
+        PS2X_DELAY_END();
         ctx->pc = jumpTarget;
         #if defined(PS2X_STRICT_RETURN_DIAGNOSTICS) && PS2X_STRICT_RETURN_DIAGNOSTICS
         (void)runtime->dispatchGuestBranch(rdram, ctx, jumpTarget, 0x1C4C3Cu, 0u, PS2Runtime::GuestBranchKind::Return, "JR $ra");
@@ -68,9 +65,9 @@ label_1c4c38:
         return;
         #endif
     }
-    ctx->pc = 0x1C4C44u;
+    PS2X_PC(0x1C4C44u);
     // 0x1c4c44: 0x0  nop
-    ctx->pc = 0x1c4c44u;
+    PS2X_PC(0x1c4c44u);
     // NOP
-    ctx->pc = 0x1c4c48u;
+    PS2X_PC_SYNC(0x1c4c48u);
 }

@@ -14,6 +14,7 @@
 // game executed; without it every pair that decodes is emitted.
 #include "runtime/ps2_vu1.h"
 
+#include <cstdlib>
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
@@ -135,6 +136,20 @@ int main(int argc, char **argv)
         for (uint32_t which = 0; which < 2u; ++which)
             hotCountOf[which] = std::max<uint64_t>(total[which] / 2000u, 1u);
     }
+    // PS2X_VU_RECOMPILE_ENTRIES=<file>: pairs where a program starts inside a block (lines "unit hash pc", hash = the
+    // image's or program's own). The ones the profile shows and the file lacks are added to it.
+    std::set<std::tuple<uint32_t, uint64_t, uint32_t>> entries;
+    const char *entriesPath = std::getenv("PS2X_VU_RECOMPILE_ENTRIES");
+    if (entriesPath)
+        if (std::FILE *file = std::fopen(entriesPath, "r"))
+        {
+            unsigned unitOf, pc;
+            unsigned long long hash;
+            while (std::fscanf(file, "%u %llx %x", &unitOf, &hash, &pc) == 3)
+                entries.insert({unitOf, hash, pc});
+            std::fclose(file);
+        }
+    const size_t knownEntries = entries.size();
     std::string pairFunctions, declarations, table[2], programTable;
     std::vector<std::pair<uint32_t, std::string>> functions; // pairs, text of one image/program function
     size_t programCount = 0;
@@ -367,6 +382,20 @@ int main(int argc, char **argv)
                 for (uint32_t q = 0; q < kPairs; ++q)
                     if (target[q] && included[q] && blockLength[q] == 0u)
                         scan(q, true);
+            // Where the EE starts a program (or a JR lands) inside a block: no branch shows it, the recorded traces do (the
+            // pair ran more often than the one before it). Such a pair starts a block of its own too. An entry in neither the
+            // traces nor the entries file has no case label: it goes to the interpreter until the next block, as before.
+            const auto runs = [&](uint32_t p) -> uint64_t
+            {
+                const auto found = profile.find(std::make_tuple(unit, p * 8u, facts[p].lower, facts[p].upper));
+                return found != profile.end() ? found->second : 0u;
+            };
+            for (uint32_t q = 1; q < kPairs; ++q)
+                if (inBlock[q] && blockLength[q] == 0u && !afterBranch(q) && (runs(q) > runs(q - 1u) || entries.count({unit, hash, q * 8u}) != 0u))
+                {
+                    scan(q, true);
+                    entries.insert({unit, hash, q * 8u});
+                }
             // PS2X_VU_RECOMPILE_NONDIRECT=<file>: the pairs left to stepPair() and why (appended, one line per pair:
             // pc, lower, upper, bits, reason), to be joined with a PS2X_VU_PC_HISTOGRAM of a trace.
             if (const char *path = std::getenv("PS2X_VU_RECOMPILE_NONDIRECT"))
@@ -513,12 +542,13 @@ int main(int argc, char **argv)
         }
         // Entries into the middle of a direct block (a branch target or a return point the block analysis did not see,
         // or the pair after one the interpreter took): those pairs had no case label, so each went to the interpreter until
-        // the next block began. Each block's inner pairs now also get per-pair code, chained to the block's end.
+        // the next block began. With PS2X_VU_RECOMPILE_MID_PAIRS=1 each block's inner pairs also get per-pair code, chained to the
+        // block's end (off: the entries the traces show start blocks of their own, which run about ten times faster).
         // (A pair that starts a block of its own already has a label: the chain stops before it and the dispatch goes on there.)
         std::vector<bool> chained(kPairs, false);
         for (uint32_t p = 0; p < kPairs; ++p)
         {
-            if (blockLength[p] < 2u)
+            if (blockLength[p] < 2u || !std::getenv("PS2X_VU_RECOMPILE_MID_PAIRS"))
                 continue;
             const uint32_t end = std::min<uint32_t>(p + blockLength[p], kPairs);
             for (uint32_t q = p + 1u; q < end; ++q)
@@ -609,6 +639,14 @@ int main(int argc, char **argv)
         table[unit] += text;
     }
 
+    if (entriesPath && entries.size() != knownEntries)
+        if (std::FILE *file = std::fopen(entriesPath, "wb"))
+        {
+            for (const auto &[unitOf, hash, pc] : entries)
+                std::fprintf(file, "%u %016llx %04x\n", unitOf, static_cast<unsigned long long>(hash), pc);
+            std::fclose(file);
+            std::fprintf(stderr, "%s: %zu new entries, to be committed\n", entriesPath, entries.size() - knownEntries);
+        }
     std::FILE *out = std::fopen(outputPath, "wb");
     if (!out)
     {

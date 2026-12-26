@@ -9,6 +9,7 @@
 #include "runtime/ps2_address.h"
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
+#include "ps2_vif1_scan.h"
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -444,25 +445,86 @@ namespace
         enum Kind : uint8_t { Gif, Vif1, Vif1Reset, Display } kind = Gif;
         uint32_t value = 0u;
         std::vector<uint8_t> data;
+        std::vector<uint8_t> copy; // PS2X_DMA_CHAIN_VERIFY
         uint64_t display[8] = {};
+        bool frame = false; // Display: the first change of a vertical blank, that is, a new frame
+        std::chrono::steady_clock::time_point queuedAt{};
     };
-    struct DmaSink
+    struct DmaSink : Vif1Shadow // EE-side shadow of the queued VIF1 stream
     {
         std::mutex mutex;
         std::condition_variable work, done;
         std::deque<DmaSinkJob> queue;
         size_t queuedBytes = 0u;
         uint64_t submitted = 0u, completed = 0u;
+        uint32_t queuedFrames = 0u;
         bool started = false;
-        // EE-side shadow of the queued VIF1 stream.
-        bool maskShadow = false;
-        uint32_t cycleShadow = 0u;
-        uint32_t pendingDirectQw = 0u;
-        uint32_t fifoPacketsShadow = 0u; // PATH3 packets held behind the mask (GIF_STAT.FQC)
     };
     DmaSink g_dmaSink;
     thread_local bool t_onDmaSinkThread = false;
     constexpr size_t kDmaSinkMaxQueuedBytes = 24u * 1024u * 1024u;
+    // Frames the game may be ahead of the worker. With the byte limit alone, a scene VU1 cannot draw at 60 a second
+    // filled the queue and the game then stopped until half of it was gone, ~55 ms at once (and the IOP with it, which
+    // cut the sound). PS2X_SINK_FRAMES=<n>, 0 (default) for the byte limit alone: 2 makes the stops short, but on its own
+    // it cuts the sound more, so it goes with PS2X_IOP_REAL_TIME=1 (EeScheduler.cpp).
+    const uint32_t kDmaSinkMaxQueuedFrames = [] {
+        const char *value = std::getenv("PS2X_SINK_FRAMES");
+        return value ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
+    }();
+
+    // PS2X_SINK_SOFT=1: at the byte limit the game goes on as soon as its chain fits, not when half of the queue is gone.
+    const bool kDmaSinkSoftLimit = [] {
+        const char *value = std::getenv("PS2X_SINK_SOFT");
+        return value && value[0] == '1';
+    }();
+
+    // PS2X_SINK_STATS=1: every 2 s, how often and how long the game waited here, how old the frames were when the worker
+    // finished them, the time between them, and what the worker was given (chains, bytes, time busy with them, most bytes
+    // queued). Under the sink's mutex.
+    struct DmaSinkStats
+    {
+        const bool enabled = std::getenv("PS2X_SINK_STATS") != nullptr;
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now(), period = start, frame = start;
+        uint32_t waits = 0u, frames = 0u;
+        double waitMs = 0.0, waitMaxMs = 0.0, ageMs = 0.0, ageMaxMs = 0.0;
+        uint32_t chains = 0u;
+        size_t bytes = 0u, queuedMax = 0u;
+        double busyMs = 0.0;
+        std::string intervals;
+
+        static double ms(std::chrono::steady_clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); }
+        void waited(std::chrono::steady_clock::time_point begin)
+        {
+            const double took = ms(std::chrono::steady_clock::now() - begin);
+            ++waits;
+            waitMs += took;
+            waitMaxMs = std::max(waitMaxMs, took);
+        }
+        void frameDone(std::chrono::steady_clock::time_point queuedAt)
+        {
+            const auto now = std::chrono::steady_clock::now();
+            const double age = ms(now - queuedAt);
+            ++frames;
+            ageMs += age;
+            ageMaxMs = std::max(ageMaxMs, age);
+            char one[16];
+            std::snprintf(one, sizeof one, " %.1f", ms(now - frame));
+            intervals += one;
+            frame = now;
+            if (now - period < std::chrono::seconds(2))
+                return;
+            std::fprintf(stderr, "[sink-stats] t=%.2f frames %u waits %u, %.1f ms, max %.1f | frame age mean %.1f max %.1f ms | intervals%s | %u chains, %.2f MB, busy %.0f of %.0f ms, queue max %.1f MB\n",
+                         ms(now - start) * 1e-3, frames, waits, waitMs, waitMaxMs, ageMs / frames, ageMaxMs, intervals.c_str(),
+                         chains, double(bytes) / 1048576.0, busyMs, ms(now - period), double(queuedMax) / 1048576.0);
+            period = now;
+            waits = frames = 0u;
+            waitMs = waitMaxMs = ageMs = ageMaxMs = busyMs = 0.0;
+            chains = 0u;
+            bytes = queuedMax = 0u;
+            intervals.clear();
+        }
+    };
+    DmaSinkStats g_dmaSinkStats;
 
     inline bool dmaSinkEnabled()
     {
@@ -476,28 +538,41 @@ namespace
     // True on the EE side while chains are handed to the worker.
     inline bool dmaSinkActive() { return dmaSinkEnabled() && !t_onDmaSinkThread; }
 
-    // Buffers of the flattened DMA chains go back to the game thread once the worker is done with them: a
-    // fresh allocation of that size is new memory every kick, and filling it costs a page fault per page.
+    // Buffers of the flattened DMA chains go back to the game thread once their data was used: a fresh allocation of
+    // that size is new memory every kick, and filling it costs a page fault per page. Whoever gives one back has
+    // finished with it: the VIF and the GIF copy what they keep. Small chains stay out of this, and what is kept is
+    // limited in number and in bytes.
     struct DmaChainBufferPool
     {
+        static constexpr size_t kSmallest = 16384u, kGrain = 262144u, kMaxCount = 12u, kMaxBytes = 24u * 1024u * 1024u;
         std::mutex mutex;
         std::vector<std::vector<uint8_t>> free;
+        size_t bytes = 0u;
     };
     DmaChainBufferPool g_dmaChainBuffers;
+    // PS2X_DMA_CHAIN_VERIFY=1: the worker compares each chain, before and after using it, with a copy made when it was
+    // put together, and a buffer given back is overwritten, so that anyone still reading it shows.
+    const bool kDmaChainVerify = std::getenv("PS2X_DMA_CHAIN_VERIFY") != nullptr;
+
     std::vector<uint8_t> dmaChainBufferTake(size_t wanted)
     {
         std::vector<uint8_t> buffer;
+        if (wanted >= DmaChainBufferPool::kSmallest)
         {
+            // All of about the same few sizes, so that one chain's buffer serves the next.
+            wanted = (wanted + DmaChainBufferPool::kGrain - 1u) / DmaChainBufferPool::kGrain * DmaChainBufferPool::kGrain;
             std::lock_guard<std::mutex> lock(g_dmaChainBuffers.mutex);
             auto &pool = g_dmaChainBuffers.free;
-            size_t best = pool.size();
+            size_t best = pool.size(); // the smallest one that is enough, or else the largest, which then grows
             for (size_t i = 0; i < pool.size(); ++i)
-                if (pool[i].capacity() >= wanted && (best == pool.size() || pool[i].capacity() < pool[best].capacity()))
+            {
+                const size_t size = pool[i].capacity(), chosen = best != pool.size() ? pool[best].capacity() : 0u;
+                if (best == pool.size() || (size >= wanted ? chosen < wanted || size < chosen : chosen < wanted && size > chosen))
                     best = i;
-            if (best == pool.size() && !pool.empty())
-                best = pool.size() - 1u;
+            }
             if (best != pool.size())
             {
+                g_dmaChainBuffers.bytes -= pool[best].capacity();
                 buffer = std::move(pool[best]);
                 pool.erase(pool.begin() + static_cast<std::ptrdiff_t>(best));
             }
@@ -508,11 +583,24 @@ namespace
     }
     void dmaChainBufferGive(std::vector<uint8_t> &&buffer)
     {
-        if (buffer.capacity() < 16384u)
+        const size_t size = buffer.capacity();
+        if (size < DmaChainBufferPool::kSmallest)
             return;
+        if (kDmaChainVerify)
+            std::fill(buffer.begin(), buffer.end(), uint8_t(0xDB));
         std::lock_guard<std::mutex> lock(g_dmaChainBuffers.mutex);
-        if (g_dmaChainBuffers.free.size() < 12u)
-            g_dmaChainBuffers.free.push_back(std::move(buffer));
+        if (g_dmaChainBuffers.free.size() >= DmaChainBufferPool::kMaxCount || g_dmaChainBuffers.bytes + size > DmaChainBufferPool::kMaxBytes)
+            return;
+        g_dmaChainBuffers.bytes += size;
+        g_dmaChainBuffers.free.push_back(std::move(buffer));
+    }
+    void dmaChainVerify(const DmaSinkJob &job, bool used)
+    {
+        static uint64_t verified = 0u, mismatches = 0u;
+        if (job.data != job.copy && ++mismatches <= 8u)
+            std::fprintf(stderr, "[dma-chain] mismatch: %zu bytes, %s\n", job.data.size(), used ? "after its use" : "before its use");
+        if (used && ++verified % 600u == 0u)
+            std::fprintf(stderr, "[dma-chain] verified=%llu mismatches=%llu\n", (unsigned long long)verified, (unsigned long long)mismatches);
     }
 
     void dmaSinkRun(PS2Memory *memory)
@@ -528,6 +616,7 @@ namespace
             DmaSinkJob job = std::move(sink.queue.front());
             sink.queue.pop_front();
             lock.unlock();
+            const auto jobBegin = g_dmaSinkStats.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             // PS2X_SINK_TRACE=<trigger file>: once it exists, one line per job for 400 jobs (kind, bytes, PATH3 FIFO
             // depth before and after, MSKPATH3 windows in it), in the order the worker runs them.
             static const char *sinkTrace = std::getenv("PS2X_SINK_TRACE");
@@ -536,6 +625,9 @@ namespace
                 if (FILE *f = std::fopen(sinkTrace, "rb")) { std::fclose(f); sinkTraceLeft = 400; }
             const size_t fifoBefore = memory->m_path3MaskedFifo.size();
             const uint64_t unmasksBefore = g_path3GateStats.unmasks;
+            const bool verifyChain = !job.copy.empty();
+            if (verifyChain)
+                dmaChainVerify(job, false);
             switch (job.kind)
             {
             case DmaSinkJob::Gif:
@@ -586,10 +678,25 @@ namespace
                 }
             }
             const size_t jobBytes = job.data.size();
+            if (verifyChain)
+                dmaChainVerify(job, true);
             dmaChainBufferGive(std::move(job.data));
             lock.lock();
+            if (g_dmaSinkStats.enabled)
+            {
+                g_dmaSinkStats.busyMs += DmaSinkStats::ms(std::chrono::steady_clock::now() - jobBegin);
+                g_dmaSinkStats.queuedMax = std::max(g_dmaSinkStats.queuedMax, sink.queuedBytes);
+                g_dmaSinkStats.bytes += jobBytes;
+                g_dmaSinkStats.chains += jobBytes != 0u;
+            }
             sink.queuedBytes -= jobBytes;
             ++sink.completed;
+            if (job.frame)
+            {
+                --sink.queuedFrames;
+                if (g_dmaSinkStats.enabled)
+                    g_dmaSinkStats.frameDone(job.queuedAt);
+            }
             sink.done.notify_all();
         }
     }
@@ -603,13 +710,28 @@ namespace
             sink.started = true;
             std::thread(dmaSinkRun, memory).detach();
         }
-        if (sink.queuedBytes > kDmaSinkMaxQueuedBytes)
+        job.frame = job.kind == DmaSinkJob::Display && g_ps2xPresentArmed.exchange(false, std::memory_order_acq_rel);
+        // A job larger than the byte limit goes in once the queue is empty.
+        const bool limitFrames = kDmaSinkMaxQueuedFrames != 0u;
+        const auto room = [&] {
+            return (sink.queuedBytes == 0u || sink.queuedBytes + job.data.size() <= kDmaSinkMaxQueuedBytes) &&
+                   (!limitFrames || !job.frame || sink.queuedFrames < kDmaSinkMaxQueuedFrames);
+        };
+        const bool soft = limitFrames || kDmaSinkSoftLimit;
+        if (soft ? !room() : sink.queuedBytes > kDmaSinkMaxQueuedBytes)
         {
-            Ps2xWaitTimer waited(kPs2xWaitGameForVif1Room);
-            sink.done.wait(lock, [&] { return sink.queuedBytes <= kDmaSinkMaxQueuedBytes / 2u; });
+            const Ps2xWaitTimer waited(kPs2xWaitGameForVif1Room);
+            sink.done.wait(lock, [&] { return soft ? room() : sink.queuedBytes <= kDmaSinkMaxQueuedBytes / 2u; });
+            if (g_dmaSinkStats.enabled)
+                g_dmaSinkStats.waited(waited.begin);
+        }
+        if (job.frame)
+        {
+            ++sink.queuedFrames;
+            job.queuedAt = std::chrono::steady_clock::now();
         }
         ps2xMark(job.kind == DmaSinkJob::Vif1 ? 'K' : job.kind == DmaSinkJob::Gif ? 'P' : 'o', uint32_t(job.data.size()));
-        if (job.kind == DmaSinkJob::Display && g_ps2xPresentArmed.exchange(false, std::memory_order_acq_rel))
+        if (job.frame)
             g_ps2xPresents.fetch_add(1u, std::memory_order_relaxed);
         if (job.kind == DmaSinkJob::Vif1)
             g_ps2xVif1KickNs.store(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()), std::memory_order_relaxed);
@@ -631,93 +753,36 @@ namespace
         sink.done.wait(lock, [&] { return sink.completed >= target; });
     }
 
-    // Walks a VIF1 command stream the way processVIF1DataPrefix() consumes it,
-    // tracking only what decides command lengths and the PATH3 mask.
+    // The scan that went along with the chain being put together, in writeIORegister(), and that chain.
+    Vif1ChainScan g_vif1ChainScan;
+    const uint8_t *g_vif1ScannedChain = nullptr;
+    size_t g_vif1ScannedBytes = 0u;
+
     void dmaSinkScanVif1(const uint8_t *data, uint32_t sizeBytes)
     {
-        DmaSink &sink = g_dmaSink;
-        uint32_t pos = 0u;
-        while (pos + 4u <= sizeBytes)
+        const bool scanned = g_vif1ScannedChain == data && g_vif1ScannedBytes == sizeBytes;
+        g_vif1ScannedChain = nullptr;
+        // PS2X_VIF1_SCAN_VERIFY=1: the whole chain is walked too, and both have to leave the same.
+        static const bool verify = std::getenv("PS2X_VIF1_SCAN_VERIFY") != nullptr;
+        const Vif1Shadow before = g_dmaSink;
+        if (!scanned || !g_vif1ChainScan.finish(g_dmaSink, sizeBytes))
+            scanVif1(g_dmaSink, data, sizeBytes);
+        else if (verify)
         {
-            if (sink.pendingDirectQw != 0u)
+            static uint64_t verified = 0u, mismatches = 0u, bytes = 0u;
+            Vif1Shadow whole = before;
+            scanVif1(whole, data, sizeBytes);
+            bytes += sizeBytes;
+            if (whole.maskShadow != g_dmaSink.maskShadow || whole.cycleShadow != g_dmaSink.cycleShadow ||
+                whole.pendingDirectQw != g_dmaSink.pendingDirectQw || whole.fifoPacketsShadow != g_dmaSink.fifoPacketsShadow)
             {
-                const uint32_t availableQw = (sizeBytes - pos) / 16u;
-                if (availableQw == 0u)
-                    break;
-                const uint32_t chunkQw = std::min(sink.pendingDirectQw, availableQw);
-                pos += chunkQw * 16u;
-                sink.pendingDirectQw -= chunkQw;
-                continue;
+                if (++mismatches <= 8u)
+                    std::fprintf(stderr, "[vif1-scan] mismatch: %u bytes, mask %d/%d cycle %04x/%04x direct %u/%u packets %u/%u\n", sizeBytes, g_dmaSink.maskShadow, whole.maskShadow,
+                                 g_dmaSink.cycleShadow, whole.cycleShadow, g_dmaSink.pendingDirectQw, whole.pendingDirectQw, g_dmaSink.fifoPacketsShadow, whole.fifoPacketsShadow);
+                static_cast<Vif1Shadow &>(g_dmaSink) = whole;
             }
-            uint32_t cmd;
-            std::memcpy(&cmd, data + pos, 4);
-            pos += 4u;
-            const uint8_t opcode = (cmd >> 24) & 0x7Fu;
-            const uint16_t imm = cmd & 0xFFFFu;
-            const uint8_t num = (cmd >> 16) & 0xFFu;
-            if (opcode == 0x01u) // STCYCL
-                sink.cycleShadow = imm;
-            else if (opcode == 0x06u) // MSKPATH3
-            {
-                const bool wasMasked = sink.maskShadow;
-                sink.maskShadow = (imm & 0x8000u) != 0u;
-                if (wasMasked && !sink.maskShadow && sink.fifoPacketsShadow != 0u)
-                    --sink.fifoPacketsShadow; // each unmask releases one packet
-            }
-            else if (opcode == 0x20u) // STMASK
-            {
-                if (pos + 4u > sizeBytes)
-                    break;
-                pos += 4u;
-            }
-            else if (opcode == 0x30u || opcode == 0x31u) // STROW / STCOL
-            {
-                if (pos + 16u > sizeBytes)
-                    break;
-                pos += 16u;
-            }
-            else if (opcode == 0x4Au) // MPG
-            {
-                pos += (num == 0u ? 256u : static_cast<uint32_t>(num)) * 8u;
-                if (pos > sizeBytes)
-                    break;
-            }
-            else if (opcode == 0x50u || opcode == 0x51u) // DIRECT / DIRECTHL
-            {
-                const uint32_t requestedQw = imm == 0u ? 65536u : imm;
-                const uint32_t availableQw = (sizeBytes - pos) / 16u;
-                if (requestedQw > availableQw)
-                {
-                    sink.pendingDirectQw = requestedQw - availableQw;
-                    break;
-                }
-                pos += requestedQw * 16u;
-            }
-            else if ((opcode & 0x60u) == 0x60u) // UNPACK
-            {
-                const uint32_t vn = (opcode >> 2) & 0x3u;
-                const uint32_t vl = opcode & 0x3u;
-                const uint32_t bitsPerComponent = vl == 0u ? 32u : (vl == 1u ? 16u : (vl == 2u ? 8u : (vn == 3u ? 4u : 16u)));
-                const uint32_t bitsPerVector = (vl == 3u && vn == 3u) ? 16u : (vn + 1u) * bitsPerComponent;
-                const uint32_t bytesPerVector = (bitsPerVector + 7u) / 8u;
-                const uint32_t writeVectorCount = num == 0u ? 256u : static_cast<uint32_t>(num);
-                uint32_t cl = sink.cycleShadow & 0xFFu;
-                uint32_t wl = (sink.cycleShadow >> 8) & 0xFFu;
-                if (cl == 0u)
-                    cl = 1u;
-                if (wl == 0u)
-                    wl = 256u;
-                uint32_t sourceVectorCount = writeVectorCount;
-                if (cl < wl)
-                {
-                    const uint32_t fullBlocks = writeVectorCount / wl;
-                    const uint32_t remainder = std::min(writeVectorCount % wl, cl);
-                    sourceVectorCount = fullBlocks * cl + remainder;
-                }
-                pos += (sourceVectorCount * bytesPerVector + 3u) & ~3u;
-                if (pos > sizeBytes)
-                    break;
-            }
+            if ((++verified % 600u) == 0u)
+                std::fprintf(stderr, "[vif1-scan] verified=%llu mismatches=%llu, %.1f MB\n", (unsigned long long)verified, (unsigned long long)mismatches, double(bytes) / 1048576.0);
         }
     }
 
@@ -2116,6 +2181,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         return true;
                     }();
 
+                    const bool scanning = channelBase == 0x10009000u && dmaSinkActive();
+                    if (scanning)
+                        g_vif1ChainScan.begin(g_dmaSink);
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
@@ -2146,7 +2214,11 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                 chunk = maxSz2 - src;
                             if (chunk == 0)
                                 break;
+                            if (scanning)
+                                chunk = std::min(chunk, Vif1ChainScan::kPiece);
                             chainBuf.insert(chainBuf.end(), base2 + src, base2 + src + chunk);
+                            if (scanning)
+                                g_vif1ChainScan.follow(chainBuf.data(), chainBuf.size());
                             bytes -= chunk;
                             src += chunk;
                         }
@@ -2415,7 +2487,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     chcr = (chcr & 0x0000FFFFu) | (lastTagUpper << 16);
                     chainHint = chainBuf.size();
                     if (chainBuf.empty())
+                    {
                         chcr &= ~0x100u;
+                        dmaChainBufferGive(std::move(chainBuf));
+                    }
                     m_ioRegisters[channelBase + 0x00] = chcr;
                     traceGifTimeline("DMA_CHAIN_READY", channelBase, chainBuf.size(),
                                      (static_cast<uint64_t>(tagsProcessed) << 32u) | tagAddr);
@@ -2458,6 +2533,12 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             g_orderTraceVifKick = g_orderTraceCycles;
                             ps2xOrderTrace('B', static_cast<uint32_t>(pt.chainData.size() / 1024u)); // VIF1 chain KiB
                             ps2xOrderTrace('N', static_cast<uint32_t>(tagsProcessed));           // VIF1 DMAtags
+                            if (scanning)
+                            {
+                                g_vif1ChainScan.follow(pt.chainData.data(), pt.chainData.size()); // the last DMAtag may have no data
+                                g_vif1ScannedChain = pt.chainData.data();
+                                g_vif1ScannedBytes = pt.chainData.size();
+                            }
                             m_pendingVif1Transfers.push_back(std::move(pt));
                         }
                         else if (channelBase == 0x10008000u)
@@ -2625,6 +2706,8 @@ void PS2Memory::processPendingTransfers()
                 DmaSinkJob job;
                 job.kind = DmaSinkJob::Gif;
                 job.data = std::move(p.chainData);
+                if (kDmaChainVerify)
+                    job.copy = job.data;
                 dmaSinkEnqueue(this, std::move(job));
             }
             m_pendingGifTransfers.clear();
@@ -2634,6 +2717,8 @@ void PS2Memory::processPendingTransfers()
                 DmaSinkJob job;
                 job.kind = DmaSinkJob::Vif1;
                 job.data = std::move(p.chainData);
+                if (kDmaChainVerify)
+                    job.copy = job.data;
                 dmaSinkEnqueue(this, std::move(job));
                 hadVif1Early = true;
             }
@@ -2806,6 +2891,7 @@ void PS2Memory::processPendingTransfers()
         if (!p.chainData.empty())
         {
             processVIF0Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
+            dmaChainBufferGive(std::move(p.chainData));
         }
         else if (p.qwc > 0)
         {

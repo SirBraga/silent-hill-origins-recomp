@@ -501,6 +501,14 @@ private:
     bool ensureDecodedCodeCache(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory);
     void analyzeFastPairs(uint32_t pairCount);
     PairFacts pairFactsOf(const DecodedInstructionPair &decoded) const;
+    // Native replacement of whole lots of the game's programs (ps2_vu1_hle.cpp, PS2X_VU_HLE).
+    struct HleCheck;
+    static HleCheck &hleCheck();
+    static bool hleEnabled();
+    bool hleTry(uint32_t codeSize, uint8_t *vuData, uint32_t dataSize, uint64_t budgetEnd);
+    void hleCompare(uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, uint32_t dataSize);
+    int hleRun(int family, uint8_t *vuData, uint64_t budgetEnd);
+    static uint64_t hleKick(VU1Interpreter &vu, uint64_t cycle, uint32_t address);
     void runFast(uint8_t *vuCode, uint32_t codeSize,
                  uint8_t *vuData, uint32_t dataSize,
                  GS &gs, PS2Memory *memory, uint32_t maxCycles, bool recompiled);

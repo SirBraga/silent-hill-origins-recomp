@@ -1,5 +1,6 @@
 #include "ps2_wait.h"
 #include "runtime/ee_scheduler.h"
+#include "EeHitchLog.h"
 
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
@@ -11,7 +12,10 @@
 #include "runtime/ps2_wait_stats.h"
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -128,6 +132,115 @@ namespace
             next += period;
         return std::chrono::steady_clock::time_point(std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::nanoseconds(next)));
     }
+    // Time dropped after a slow stretch (processDueDeadlines) is lost to the game but not to the IOP, which on the console
+    // runs on its own: without it the sound came out slower than real time and was cut whenever the game was. It is
+    // limited because a long stop is not a slow stretch. PS2X_IOP_REAL_TIME=1 turns it on.
+    const bool kIopKeepsRealTime = []
+    {
+        const char *value = std::getenv("PS2X_IOP_REAL_TIME");
+        return value && value[0] == '1';
+    }();
+    constexpr auto kMaxIopCredit = std::chrono::milliseconds(100);
+
+    // PS2X_EE_IDLE_SLICE_US=<us>: how long an idle EE sleeps before it gives the time that went by to the timers and the
+    // IOP; 0 (default) sleeps to the deadline. The IOP only runs on the cycles the EE accounts, so slices of 1000 answer
+    // its requests up to a blank earlier. Start-up loads ~5 % faster, no gain measured at the doors.
+    const auto kIdleSlice = []
+    {
+        const char *value = std::getenv("PS2X_EE_IDLE_SLICE_US");
+        return std::chrono::microseconds(value ? std::max(0l, std::strtol(value, nullptr, 10)) : 0l);
+    }();
+
+    // PS2X_EE_HITCH_LOG (EeHitchLog.h). Only the EE thread touches this state.
+    struct HitchTotals
+    {
+        uint64_t idle = 0, pace = 0, vif1 = 0, iop = 0, sifs = 0, sifNs = 0, reads = 0, bytes = 0, readNs = 0;
+    };
+    HitchTotals g_hitch;
+    const uint64_t g_hitchStart = ps2x_hitch::nowNs();
+    std::map<std::pair<int, int>, uint64_t> g_hitchIdle; // the main thread's wait (reason, object) -> ns
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> g_hitchCode; // guest (pc, ra) at the blanks since the last new frame -> blanks
+
+    HitchTotals hitchTotals()
+    {
+        HitchTotals t = g_hitch;
+        t.vif1 = g_ps2xWaitNs[kPs2xWaitGameForVif1Room].load(std::memory_order_relaxed) + g_ps2xWaitNs[kPs2xWaitGameForVif1Done].load(std::memory_order_relaxed);
+        t.iop = g_ps2xWaitNs[kPs2xWaitGameForIop].load(std::memory_order_relaxed);
+        t.sifs = ps2x_hitch::sifCount.load(std::memory_order_relaxed);
+        t.sifNs = ps2x_hitch::sifNs.load(std::memory_order_relaxed);
+        t.reads = ps2x_hitch::discReads.load(std::memory_order_relaxed);
+        t.bytes = ps2x_hitch::discBytes.load(std::memory_order_relaxed);
+        t.readNs = ps2x_hitch::discNs.load(std::memory_order_relaxed);
+        return t;
+    }
+
+    void hitchPrint(const char *title, uint64_t ns, const HitchTotals &from, const HitchTotals &to, const std::map<std::pair<int, int>, uint64_t> &idleFrom)
+    {
+        const auto ms = [](uint64_t value) { return double(value) * 1e-6; };
+        const uint64_t waited = (to.idle - from.idle) + (to.pace - from.pace) + (to.vif1 - from.vif1) + (to.iop - from.iop);
+        const uint64_t sifs = to.sifs - from.sifs;
+        std::string waits;
+        for (const auto &[key, total] : g_hitchIdle)
+        {
+            const auto before = idleFrom.find(key);
+            const uint64_t spent = total - (before == idleFrom.end() ? 0u : before->second);
+            if (spent < 1000000u)
+                continue;
+            char one[48];
+            std::snprintf(one, sizeof one, " %d:%d=%.0f", key.first, key.second, ms(spent));
+            waits += one;
+        }
+        std::fprintf(stderr, "[ee-hitch] t=%.2f %s %.1f ms: work %.1f, idle %.1f (main wait reason:id%s), pace %.1f, vif1 %.1f, iop %.1f | sif %llu, queued %.2f ms mean | disc %llu reads, %.0f KB, %.1f ms\n",
+                     ms(ps2x_hitch::nowNs() - g_hitchStart) * 1e-3, title, ms(ns), ms(ns > waited ? ns - waited : 0u), ms(to.idle - from.idle), waits.c_str(), ms(to.pace - from.pace), ms(to.vif1 - from.vif1),
+                     ms(to.iop - from.iop), static_cast<unsigned long long>(sifs), sifs ? ms(to.sifNs - from.sifNs) / double(sifs) : 0.0,
+                     static_cast<unsigned long long>(to.reads - from.reads), double(to.bytes - from.bytes) / 1024.0, ms(to.readNs - from.readNs));
+    }
+
+    void hitchPrintCode()
+    {
+        std::vector<std::pair<uint32_t, std::pair<uint32_t, uint32_t>>> top;
+        for (const auto &[at, blanks] : g_hitchCode)
+            top.push_back({blanks, at});
+        std::sort(top.rbegin(), top.rend());
+        std::fprintf(stderr, "[ee-hitch]   game code at the blanks (pc/ra x blanks):");
+        for (size_t i = 0; i < std::min<size_t>(top.size(), 8u); ++i)
+            std::fprintf(stderr, " %x/%x x%u", top[i].second.first, top[i].second.second, top[i].first);
+        std::fprintf(stderr, "\n");
+    }
+
+    // At every vertical blank, with the guest code it interrupted (0 when every thread was asleep).
+    void hitchCheck(uint32_t pc, uint32_t ra)
+    {
+        ++g_hitchCode[{pc, ra}];
+        struct Mark
+        {
+            uint64_t at = 0;
+            HitchTotals totals;
+            std::map<std::pair<int, int>, uint64_t> idle;
+        };
+        static Mark frame, period;
+        static uint64_t flips = 0;
+        const uint64_t now = ps2x_hitch::nowNs(), flipsNow = g_ps2xDisplayFlips.load(std::memory_order_relaxed);
+        const HitchTotals totals = hitchTotals();
+        if (flipsNow != flips)
+        {
+            if (frame.at != 0u && double(now - frame.at) * 1e-6 > ps2x_hitch::thresholdMs())
+            {
+                hitchPrint("no new frame for", now - frame.at, frame.totals, totals, frame.idle);
+                hitchPrintCode();
+            }
+            g_hitchCode.clear();
+            flips = flipsNow;
+            frame = {now, totals, g_hitchIdle};
+        }
+        if (now - period.at >= 2000000000u)
+        {
+            if (period.at != 0u && totals.reads != period.totals.reads)
+                hitchPrint("disc busy, last", now - period.at, period.totals, totals, period.idle);
+            period = {now, totals, g_hitchIdle};
+        }
+    }
+
     constexpr auto kVBlankDuration = std::chrono::microseconds(500);
     constexpr uint64_t kAlarmTickMicroseconds = 64u;
     constexpr uint32_t kDebugPublishDispatchInterval = 4096u;
@@ -1279,7 +1392,9 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
     m_pendingInvocations.push_back(std::move(invocation));
     // Bounded diagnostics: identify producers and the active callback when delivery stalls.
     const size_t queued = m_pendingInvocations.size();
-    if (std::getenv("PS2X_CALLBACK_QUEUE_TRACE") && queued >= 64 && (queued & (queued - 1)) == 0)
+    // Read once: this runs at every interrupt, and on Windows a getenv costs tens of thousands of cycles.
+    static const bool traceQueue = std::getenv("PS2X_CALLBACK_QUEUE_TRACE") != nullptr;
+    if (traceQueue && queued >= 64 && (queued & (queued - 1)) == 0)
     {
         size_t counts[8]{};
         for (const auto &pending : m_pendingInvocations)
@@ -2026,9 +2141,12 @@ void EeScheduler::processDueDeadlines()
             // the scheduler loop, and reading the clock was a measurable part of the game thread).
             if (std::chrono::steady_clock::now() < pacingDeadline)
             {
+                const uint64_t waitBegin = ps2x_hitch::enabled() ? ps2x_hitch::nowNs() : 0u;
                 m_eventCv.wait_until(lock, ps2x_wait::deadline(pacingDeadline), [this]()
                                      { return !m_events.empty() ||
                                               m_stopRequested.load(std::memory_order_acquire); });
+                if (waitBegin != 0u)
+                    g_hitch.pace += ps2x_hitch::nowNs() - waitBegin;
                 if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
                 {
                     updateNextDeadline();
@@ -2095,8 +2213,11 @@ void EeScheduler::processDueDeadlines()
                     }
                     if (nextHostDeadline < hostNow + kVBlankPeriod / 2)
                     {
+                        const auto dropped = hostNow - scheduled.hostDeadline;
                         nextHostDeadline = hostNow + kVBlankPeriod;
                         g_ps2xVblankRebased.fetch_add(1u, std::memory_order_relaxed);
+                        if (kIopKeepsRealTime)
+                            m_runtime.advanceIopEeCycles(microsecondsToEeCycles(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::min<std::chrono::steady_clock::duration>(dropped, kMaxIopCredit)).count())));
                     }
                 }
                 scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
@@ -2119,6 +2240,11 @@ void EeScheduler::processEvent(const EeEvent &event)
         ps2xMark('V');
         g_ps2xVblanks.fetch_add(1u, std::memory_order_relaxed);
         g_ps2xPresentArmed.store(true, std::memory_order_release);
+        if (ps2x_hitch::enabled())
+        {
+            const GuestThread *running = currentThread();
+            hitchCheck(running ? running->activeContext().pc : 0u, running ? getRegU32(&running->activeContext(), 31) : 0u);
+        }
         ++m_vsyncTick;
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         if ((m_vsyncTick & 1u) != 0u)
@@ -2288,20 +2414,39 @@ void EeScheduler::waitForEvent()
         }
     }
 
-    const bool signaled = m_eventCv.wait_until(lock, ps2x_wait::deadline(hostDeadline), [this]()
-                                               { return !m_events.empty() ||
-                                                        m_stopRequested.load(std::memory_order_acquire); });
-    if (!signaled)
+    // A slice of the wait (kIdleSlice); the scheduler loop comes back for the next one after looking at what this one
+    // brought. Guest time is handed out as host time goes by, so that it reaches the deadline when the host does.
+    const auto begin = std::chrono::steady_clock::now();
+    const uint64_t remaining = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;
+    const bool slice = kIdleSlice.count() != 0 && hostDeadline - begin > kIdleSlice + kIdleSlice / 2;
+    const auto woken = [this]() { return !m_events.empty() || m_stopRequested.load(std::memory_order_acquire); };
+    const bool signaled = slice ? ps2x_wait::waitUntil(m_eventCv, lock, ps2x_wait::deadline(begin + kIdleSlice), woken)
+                                : m_eventCv.wait_until(lock, ps2x_wait::deadline(hostDeadline), woken);
+    lock.unlock();
+    if (ps2x_hitch::enabled())
     {
-        const uint64_t elapsed = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;
-        lock.unlock();
-        uint64_t remaining = elapsed;
-        while (remaining > 0u)
-        {
-            const uint32_t step = static_cast<uint32_t>(std::min<uint64_t>(remaining, std::numeric_limits<uint32_t>::max()));
-            accountCycles(step);
-            remaining -= step;
-        }
+        const uint64_t spent = ps2x_hitch::nsSince(begin);
+        g_hitch.idle += spent;
+        if (const GuestThread *main = thread(kMainThreadId))
+            g_hitchIdle[{int(main->wait.reason), waitObjectId(main->wait)}] += spent;
+    }
+    if (signaled)
+        return;
+
+    uint64_t elapsed = remaining;
+    if (slice)
+    {
+        const std::chrono::duration<double> waited = std::chrono::steady_clock::now() - begin, whole = hostDeadline - begin;
+        elapsed = static_cast<uint64_t>(double(remaining) * std::min(1.0, waited / whole));
+    }
+    while (elapsed > 0u)
+    {
+        const uint32_t step = static_cast<uint32_t>(std::min<uint64_t>(elapsed, std::numeric_limits<uint32_t>::max()));
+        accountCycles(step);
+        elapsed -= step;
+    }
+    if (!slice || m_eeCycle >= deadlineCycle)
+    {
         m_checkpointPending.store(true, std::memory_order_release);
         invalidateFastLimit();
     }

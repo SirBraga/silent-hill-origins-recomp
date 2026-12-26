@@ -24,7 +24,9 @@ O repositório inteiro tem cerca de 28 GB; o necessário fica em uns 6 GB.
 - **Python 3**, para os geradores `iop_recompile.py` e `extract_vu_programs.py`.
 - **Git for Windows**, pelo bash: `build.sh`, `compile_shaders.sh` e `rebuild_vu.sh` são scripts bash.
 - **Vulkan SDK** (LunarG): só para recompilar os shaders (`glslangValidator`) e para a camada de validação
-  (`PS2X_GS_VULKAN_VALIDATION=1`). O SPIR-V pronto já está em `ps2recomp/gpu/native/gs_shaders_spv.inc`.
+  (`PS2X_GS_VULKAN_VALIDATION=1`). O SPIR-V pronto já está em `ps2recomp/gpu/native/gs_shaders_spv.inc`. Sem o SDK,
+  `python ps2recomp/gpu/native/compile_shaders_shaderc.py --shaderc <shaderc_shared.dll>` gera o mesmo arquivo com uma
+  shaderc já instalada (o Blender traz uma, na pasta `blender.shared`).
 
 ## Build
 

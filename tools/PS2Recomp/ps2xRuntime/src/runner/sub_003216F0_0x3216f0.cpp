@@ -13,7 +13,8 @@
 
 // Function: sub_003216F0
 // Address: 0x3216f0 - 0x321700
-void sub_003216F0_0x3216f0(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {
+void sub_003216F0_0x3216f0(uint8_t* __restrict rdram, R5900Context* __restrict ctx, PS2Runtime *runtime) {
+    PS2X_EE_FRAME;
 #ifdef PS2_FUNCTION_LOG_TRACKER
     PS_LOG_ENTRY("sub_003216F0_0x3216f0");
 #endif
@@ -23,18 +24,18 @@ void sub_003216F0_0x3216f0(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtim
         default: break;
     }
 
-    ctx->pc = 0x3216f0u;
+    PS2X_PC(0x3216f0u);
 
     // 0x3216f0: 0x2403ff89  addiu       $v1, $zero, -0x77
-    ctx->pc = 0x3216f0u;
+    PS2X_PC(0x3216f0u);
     SET_GPR_S32(ctx, 3, (int32_t)ADD32(GPR_U32(ctx, 0), 4294967177));
     // 0x3216f4: 0xc  syscall     0
-    ctx->pc = 0x3216f4u;
-    ctx->pc = 0x3216F8u;
+    PS2X_PC(0x3216f4u);
+    PS2X_PC_SYNC(0x3216F8u);
 runtime->handleSyscall(rdram, ctx, 0x0u);
 label_3216f8:
     // 0x3216f8: 0x3e00008  jr          $ra
-    ctx->pc = 0x3216F8u;
+    PS2X_PC(0x3216F8u);
     {
         const uint32_t jumpTarget = GPR_U32(ctx, 31);
         ctx->pc = jumpTarget;
@@ -46,5 +47,5 @@ label_3216f8:
         return;
         #endif
     }
-    ctx->pc = 0x321700u;
+    PS2X_PC_SYNC(0x321700u);
 }

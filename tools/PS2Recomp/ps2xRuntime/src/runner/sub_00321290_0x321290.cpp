@@ -13,7 +13,8 @@
 
 // Function: sub_00321290
 // Address: 0x321290 - 0x321300
-void sub_00321290_0x321290(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {
+void sub_00321290_0x321290(uint8_t* __restrict rdram, R5900Context* __restrict ctx, PS2Runtime *runtime) {
+    PS2X_EE_FRAME;
 #ifdef PS2_FUNCTION_LOG_TRACKER
     PS_LOG_ENTRY("sub_00321290_0x321290");
 #endif
@@ -29,18 +30,18 @@ void sub_00321290_0x321290(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtim
         default: break;
     }
 
-    ctx->pc = 0x321290u;
+    PS2X_PC(0x321290u);
 
     // 0x321290: 0x24030037  addiu       $v1, $zero, 0x37
-    ctx->pc = 0x321290u;
+    PS2X_PC(0x321290u);
     SET_GPR_S32(ctx, 3, (int32_t)ADD32(GPR_U32(ctx, 0), 55));
     // 0x321294: 0xc  syscall     0
-    ctx->pc = 0x321294u;
-    ctx->pc = 0x321298u;
+    PS2X_PC(0x321294u);
+    PS2X_PC_SYNC(0x321298u);
 runtime->handleSyscall(rdram, ctx, 0x0u);
 label_321298:
     // 0x321298: 0x3e00008  jr          $ra
-    ctx->pc = 0x321298u;
+    PS2X_PC(0x321298u);
     {
         const uint32_t jumpTarget = GPR_U32(ctx, 31);
         ctx->pc = jumpTarget;
@@ -52,17 +53,17 @@ label_321298:
         return;
         #endif
     }
-    ctx->pc = 0x3212A0u;
+    PS2X_PC(0x3212A0u);
     // 0x3212a0: 0x2403ffc8  addiu       $v1, $zero, -0x38
-    ctx->pc = 0x3212a0u;
+    PS2X_PC(0x3212a0u);
     SET_GPR_S32(ctx, 3, (int32_t)ADD32(GPR_U32(ctx, 0), 4294967240));
     // 0x3212a4: 0xc  syscall     0
-    ctx->pc = 0x3212a4u;
-    ctx->pc = 0x3212A8u;
+    PS2X_PC(0x3212a4u);
+    PS2X_PC_SYNC(0x3212A8u);
 runtime->handleSyscall(rdram, ctx, 0x0u);
 label_3212a8:
     // 0x3212a8: 0x3e00008  jr          $ra
-    ctx->pc = 0x3212A8u;
+    PS2X_PC(0x3212A8u);
     {
         const uint32_t jumpTarget = GPR_U32(ctx, 31);
         ctx->pc = jumpTarget;
@@ -74,17 +75,17 @@ label_3212a8:
         return;
         #endif
     }
-    ctx->pc = 0x3212B0u;
+    PS2X_PC(0x3212B0u);
     // 0x3212b0: 0x24030039  addiu       $v1, $zero, 0x39
-    ctx->pc = 0x3212b0u;
+    PS2X_PC(0x3212b0u);
     SET_GPR_S32(ctx, 3, (int32_t)ADD32(GPR_U32(ctx, 0), 57));
     // 0x3212b4: 0xc  syscall     0
-    ctx->pc = 0x3212b4u;
-    ctx->pc = 0x3212B8u;
+    PS2X_PC(0x3212b4u);
+    PS2X_PC_SYNC(0x3212B8u);
 runtime->handleSyscall(rdram, ctx, 0x0u);
 label_3212b8:
     // 0x3212b8: 0x3e00008  jr          $ra
-    ctx->pc = 0x3212B8u;
+    PS2X_PC(0x3212B8u);
     {
         const uint32_t jumpTarget = GPR_U32(ctx, 31);
         ctx->pc = jumpTarget;
@@ -96,17 +97,17 @@ label_3212b8:
         return;
         #endif
     }
-    ctx->pc = 0x3212C0u;
+    PS2X_PC(0x3212C0u);
     // 0x3212c0: 0x2403ffc6  addiu       $v1, $zero, -0x3A
-    ctx->pc = 0x3212c0u;
+    PS2X_PC(0x3212c0u);
     SET_GPR_S32(ctx, 3, (int32_t)ADD32(GPR_U32(ctx, 0), 4294967238));
     // 0x3212c4: 0xc  syscall     0
-    ctx->pc = 0x3212c4u;
-    ctx->pc = 0x3212C8u;
+    PS2X_PC(0x3212c4u);
+    PS2X_PC_SYNC(0x3212C8u);
 runtime->handleSyscall(rdram, ctx, 0x0u);
 label_3212c8:
     // 0x3212c8: 0x3e00008  jr          $ra
-    ctx->pc = 0x3212C8u;
+    PS2X_PC(0x3212C8u);
     {
         const uint32_t jumpTarget = GPR_U32(ctx, 31);
         ctx->pc = jumpTarget;
@@ -118,17 +119,17 @@ label_3212c8:
         return;
         #endif
     }
-    ctx->pc = 0x3212D0u;
+    PS2X_PC(0x3212D0u);
     // 0x3212d0: 0x2403003b  addiu       $v1, $zero, 0x3B
-    ctx->pc = 0x3212d0u;
+    PS2X_PC(0x3212d0u);
     SET_GPR_S32(ctx, 3, (int32_t)ADD32(GPR_U32(ctx, 0), 59));
     // 0x3212d4: 0xc  syscall     0
-    ctx->pc = 0x3212d4u;
-    ctx->pc = 0x3212D8u;
+    PS2X_PC(0x3212d4u);
+    PS2X_PC_SYNC(0x3212D8u);
 runtime->handleSyscall(rdram, ctx, 0x0u);
 label_3212d8:
     // 0x3212d8: 0x3e00008  jr          $ra
-    ctx->pc = 0x3212D8u;
+    PS2X_PC(0x3212D8u);
     {
         const uint32_t jumpTarget = GPR_U32(ctx, 31);
         ctx->pc = jumpTarget;
@@ -140,17 +141,17 @@ label_3212d8:
         return;
         #endif
     }
-    ctx->pc = 0x3212E0u;
+    PS2X_PC(0x3212E0u);
     // 0x3212e0: 0x2403003c  addiu       $v1, $zero, 0x3C
-    ctx->pc = 0x3212e0u;
+    PS2X_PC(0x3212e0u);
     SET_GPR_S32(ctx, 3, (int32_t)ADD32(GPR_U32(ctx, 0), 60));
     // 0x3212e4: 0xc  syscall     0
-    ctx->pc = 0x3212e4u;
-    ctx->pc = 0x3212E8u;
+    PS2X_PC(0x3212e4u);
+    PS2X_PC_SYNC(0x3212E8u);
 runtime->handleSyscall(rdram, ctx, 0x0u);
 label_3212e8:
     // 0x3212e8: 0x3e00008  jr          $ra
-    ctx->pc = 0x3212E8u;
+    PS2X_PC(0x3212E8u);
     {
         const uint32_t jumpTarget = GPR_U32(ctx, 31);
         ctx->pc = jumpTarget;
@@ -162,17 +163,17 @@ label_3212e8:
         return;
         #endif
     }
-    ctx->pc = 0x3212F0u;
+    PS2X_PC(0x3212F0u);
     // 0x3212f0: 0x2403003d  addiu       $v1, $zero, 0x3D
-    ctx->pc = 0x3212f0u;
+    PS2X_PC(0x3212f0u);
     SET_GPR_S32(ctx, 3, (int32_t)ADD32(GPR_U32(ctx, 0), 61));
     // 0x3212f4: 0xc  syscall     0
-    ctx->pc = 0x3212f4u;
-    ctx->pc = 0x3212F8u;
+    PS2X_PC(0x3212f4u);
+    PS2X_PC_SYNC(0x3212F8u);
 runtime->handleSyscall(rdram, ctx, 0x0u);
 label_3212f8:
     // 0x3212f8: 0x3e00008  jr          $ra
-    ctx->pc = 0x3212F8u;
+    PS2X_PC(0x3212F8u);
     {
         const uint32_t jumpTarget = GPR_U32(ctx, 31);
         ctx->pc = jumpTarget;
@@ -184,5 +185,5 @@ label_3212f8:
         return;
         #endif
     }
-    ctx->pc = 0x321300u;
+    PS2X_PC_SYNC(0x321300u);
 }

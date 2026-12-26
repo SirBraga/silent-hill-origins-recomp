@@ -13,15 +13,16 @@
 
 // Function: sub_0016C798
 // Address: 0x16c798 - 0x16c7a0
-void sub_0016C798_0x16c798(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {
+void sub_0016C798_0x16c798(uint8_t* __restrict rdram, R5900Context* __restrict ctx, PS2Runtime *runtime) {
+    PS2X_EE_FRAME;
 #ifdef PS2_FUNCTION_LOG_TRACKER
     PS_LOG_ENTRY("sub_0016C798_0x16c798");
 #endif
 
-    ctx->pc = 0x16c798u;
+    PS2X_PC(0x16c798u);
 
     // 0x16c798: 0x3e00008  jr          $ra
-    ctx->pc = 0x16C798u;
+    PS2X_PC(0x16C798u);
     {
         const uint32_t jumpTarget = GPR_U32(ctx, 31);
         ctx->pc = jumpTarget;
@@ -33,5 +34,5 @@ void sub_0016C798_0x16c798(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtim
         return;
         #endif
     }
-    ctx->pc = 0x16C7A0u;
+    PS2X_PC_SYNC(0x16C7A0u);
 }

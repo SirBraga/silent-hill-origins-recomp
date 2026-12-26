@@ -378,7 +378,20 @@ namespace ps2x::iop::detail
         // Services still receive both phases through IopSubsystem, but mirroring
         // IOP bytes through an equal-numbered EE address would alias two distinct
         // PS2 address spaces and can overwrite live game data.
-        (void)transfer;
+        static const bool trace = std::getenv("PS2X_SIFDMA_TRACE") != nullptr;
+        if (!trace || transfer.phase != SifTransferPhase::AfterCopy)
+            return;
+        std::array<uint32_t, 16> head{};
+        (void)m_memory.readRam(IopMemory::physicalAddress(transfer.destinationAddress), head.data(), std::min<size_t>(transfer.size, sizeof(head)));
+        std::string words;
+        for (const uint32_t word : head)
+        {
+            char text[12];
+            std::snprintf(text, sizeof(text), " %x", word);
+            words += text;
+        }
+        std::fprintf(stderr, "[sifdma-ee] src=%08x dst=%06x size=%u:%s\n", transfer.sourceAddress, transfer.destinationAddress,
+                     transfer.size, words.c_str());
     }
 
     void IopRpcBridge::removeServersInRange(uint32_t base, uint32_t size)

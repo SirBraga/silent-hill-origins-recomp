@@ -13,7 +13,8 @@
 
 // Function: sub_0029B908
 // Address: 0x29b908 - 0x29b928
-void sub_0029B908_0x29b908(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {
+void sub_0029B908_0x29b908(uint8_t* __restrict rdram, R5900Context* __restrict ctx, PS2Runtime *runtime) {
+    PS2X_EE_FRAME;
 #ifdef PS2_FUNCTION_LOG_TRACKER
     PS_LOG_ENTRY("sub_0029B908_0x29b908");
 #endif
@@ -23,36 +24,34 @@ void sub_0029B908_0x29b908(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtim
         default: break;
     }
 
-    ctx->pc = 0x29b908u;
+    PS2X_PC(0x29b908u);
 
     // 0x29b908: 0x27bdfff0  addiu       $sp, $sp, -0x10
-    ctx->pc = 0x29b908u;
+    PS2X_PC(0x29b908u);
     SET_GPR_S32(ctx, 29, (int32_t)ADD32(GPR_U32(ctx, 29), 4294967280));
     // 0x29b90c: 0xffbf0000  sd          $ra, 0x0($sp)
-    ctx->pc = 0x29b90cu;
+    PS2X_PC(0x29b90cu);
     WRITE64(ADD32(GPR_U32(ctx, 29), 0), GPR_U64(ctx, 31));
     // 0x29b910: 0xc0a749c  jal         func_29D270
-    ctx->pc = 0x29B910u;
+    PS2X_PC(0x29B910u);
     SET_GPR_U32(ctx, 31, 0x29B918u);
-    ctx->pc = 0x29D270u;
+    PS2X_PC_SYNC(0x29D270u);
     if (!ps2xDirectCall(runtime, rdram, ctx, 0x29D270u, 0x29B910u, 0x29B918u)) {
         return;
     }
-    ctx->pc = 0x29B918u;
+    PS2X_PC(0x29B918u);
 label_29b918:
     // 0x29b918: 0xdfbf0000  ld          $ra, 0x0($sp)
-    ctx->pc = 0x29b918u;
+    PS2X_PC(0x29b918u);
     SET_GPR_U64(ctx, 31, READ64(ADD32(GPR_U32(ctx, 29), 0)));
     // 0x29b91c: 0x3e00008  jr          $ra
-    ctx->pc = 0x29B91Cu;
+    PS2X_PC(0x29B91Cu);
     {
         const uint32_t jumpTarget = GPR_U32(ctx, 31);
-        ctx->pc = 0x29B920u;
-        ctx->in_delay_slot = true;
-        ctx->branch_pc = 0x29B91Cu;
+        PS2X_DELAY_BEGIN(0x29B920u, 0x29B91Cu);
         // 0x29b920: 0x27bd0010  addiu       $sp, $sp, 0x10 (Delay Slot)
         SET_GPR_S32(ctx, 29, (int32_t)ADD32(GPR_U32(ctx, 29), 16));
-        ctx->in_delay_slot = false;
+        PS2X_DELAY_END();
         ctx->pc = jumpTarget;
         #if defined(PS2X_STRICT_RETURN_DIAGNOSTICS) && PS2X_STRICT_RETURN_DIAGNOSTICS
         (void)runtime->dispatchGuestBranch(rdram, ctx, jumpTarget, 0x29B91Cu, 0u, PS2Runtime::GuestBranchKind::Return, "JR $ra");
@@ -62,9 +61,9 @@ label_29b918:
         return;
         #endif
     }
-    ctx->pc = 0x29B924u;
+    PS2X_PC(0x29B924u);
     // 0x29b924: 0x0  nop
-    ctx->pc = 0x29b924u;
+    PS2X_PC(0x29b924u);
     // NOP
-    ctx->pc = 0x29b928u;
+    PS2X_PC_SYNC(0x29b928u);
 }

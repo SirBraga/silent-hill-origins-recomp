@@ -4,6 +4,7 @@
 #include "ps2_runtime.h"
 #include "ps2_stubs.h"
 #include "Kernel/Stubs/SIF.h"
+#include "Kernel/EeHitchLog.h"
 #include "runtime/ps2_memory.h"
 #include "Kernel/Stubs/MemoryCard.h"
 #include "Kernel/Syscalls/Common.h"
@@ -368,6 +369,7 @@ bool PS2IopHostAdapter::readHostFile(uint64_t handle,
         return false;
     }
 
+    ps2x_hitch::DiscTimer timer(size);
     std::lock_guard<std::mutex> lock(m_hostFileMutex);
     const auto it = m_hostFiles.find(handle);
     if (it == m_hostFiles.end() || !it->second.stream)
@@ -445,7 +447,8 @@ bool PS2IopHostAdapter::readPad(int port, uint8_t *state32)
     if (!state32 || port != 0)
         return false;
     const bool ok = m_runtime.padBackend().readState(port, 0, state32, 32u);
-    if (ok && std::getenv("PS2X_PAD_INPUT_TRACE"))
+    static const bool traceInput = std::getenv("PS2X_PAD_INPUT_TRACE") != nullptr; // once: getenv is slow on Windows
+    if (ok && traceInput)
     {
         static uint8_t previous[6]{};
         static unsigned count = 0;
@@ -566,7 +569,10 @@ bool PS2IopHostAdapter::sendSifCommand(uint32_t commandId,
 {
     // From the IOP's own thread the command waits for the EE thread, which delivers it at its next accounting point.
     if (ps2xIopQueueSifCommand(commandId, packet, packetSize))
+    {
+        ps2x_hitch::sifQueued();
         return true;
+    }
     uint8_t *const rdram = m_activeRdram
                                ? m_activeRdram
                                : m_runtime.memory().getRDRAM();

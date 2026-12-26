@@ -15,6 +15,9 @@ namespace launcher
         constexpr char kMagic[8] = {'P', 'S', '2', 'X', 'O', 'V', 'L', '1'};
         constexpr size_t kHeaderSize = 12, kRangeSize = 20;    // magic, u32 count; u64 image offset, u32 size, u64 data position
         constexpr size_t kArcIndex = 0x14, kArcEntrySize = 16; // u32 hash, offset, stored size, unpacked size
+        // The main-menu textures. The translation redraws them in place, so the original file has the unpacked size of
+        // ours; a disc with another size has a menu of its own (other textures, other layout), which has to stay.
+        constexpr uint32_t kMenuTextures = 0x2fe3;
 
         template <typename T>
         T get(const std::vector<char> &b, size_t at)
@@ -94,6 +97,7 @@ namespace launcher
 
         // The ranges come in pairs: a file's 16-byte entry in the SH.ARC index, then the file itself.
         bool moved = false;
+        size_t kept = 0; // ranges written so far; the data stays where it is
         for (size_t i = 0; i < count; i += 2)
         {
             const size_t entryRange = kHeaderSize + i * kRangeSize, fileRange = entryRange + kRangeSize;
@@ -108,6 +112,11 @@ namespace launcher
             const size_t entry = findEntry(arc, hash, (entryAt - (fileAt - offset) - kArcIndex) / kArcEntrySize);
             if (entry == arc.count())
                 return OverlayFit::Incompatible;
+            if (hash == kMenuTextures && arc.field(entry, 3) != get<uint32_t>(data, size_t(entryData) + 12))
+            {
+                moved = true;
+                continue;
+            }
             const uint32_t newOffset = arc.field(entry, 1);
             if (fileSize > slotSize(arc, newOffset))
                 return OverlayFit::Incompatible;
@@ -116,7 +125,12 @@ namespace launcher
             put(data, entryRange, newEntryAt);
             put(data, fileRange, newFileAt);
             put(data, size_t(entryData) + 4, newOffset);
+            std::memmove(data.data() + kHeaderSize + kept * kRangeSize, data.data() + entryRange, 2 * kRangeSize);
+            kept += 2;
         }
+        if (!kept)
+            return OverlayFit::Incompatible;
+        put(data, 8, uint32_t(kept));
         if (!moved)
             return OverlayFit::Original;
         std::ofstream o(out, std::ios::binary | std::ios::trunc);

@@ -5,7 +5,8 @@
 #include "ps2_log.h"
 #endif
 
-void sub_00296F60_0x296f60(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {
+void sub_00296F60_0x296f60(uint8_t* __restrict rdram, R5900Context* __restrict ctx, PS2Runtime *runtime) {
+    PS2X_EE_FRAME;
 #ifdef _DEBUG
     PS_LOG_ENTRY("sub_00296F60_0x296f60");
 #endif

@@ -2030,7 +2030,8 @@ uint32_t GS::downloadFifoQwc() const
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     const size_t bytes = m_backend ? m_backend->GetTransferSnapshot().localToHostPendingBytes : 0;
-    if (std::getenv("PS2X_GIF_DOWNLOAD_TRACE") && bytes == 0) {
+    static const bool traceDownload = std::getenv("PS2X_GIF_DOWNLOAD_TRACE") != nullptr; // once: the game polls here
+    if (traceDownload && bytes == 0) {
         static uint64_t polls = 0;
         if (++polls >= 65536 && (polls & (polls - 1)) == 0)
             std::fprintf(stderr, "[gs-fifo-wait] polls=%llu direction=%u size=%ux%u spsm=%u sbp=%u\n",

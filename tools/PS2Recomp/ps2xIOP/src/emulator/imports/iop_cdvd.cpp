@@ -11,6 +11,7 @@
 #include <array>
 #include <cctype>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <limits>
 #include <string>
@@ -205,6 +206,25 @@ namespace ps2x::iop::detail
             imageHandle = 0u;
         }
 
+        // sceCdCLOCK: status, second, minute, hour, padding, day, month, year; BCD except the first and the padding.
+        // The host's local time, as in the EE's sceCdReadClock (Kernel/Stubs/CD.cpp).
+        bool writeClock(uint32_t address)
+        {
+            const std::time_t now = std::time(nullptr);
+            std::tm local{};
+#ifdef _WIN32
+            if (localtime_s(&local, &now) != 0)
+                return false;
+#else
+            if (localtime_r(&now, &local) == nullptr)
+                return false;
+#endif
+            const auto bcd = [](int value) { return static_cast<uint8_t>((value / 10) << 4 | value % 10); };
+            const std::array<uint8_t, 8> clock{0u, bcd(std::min(local.tm_sec, 59)), bcd(local.tm_min), bcd(local.tm_hour), 0u,
+                                               bcd(local.tm_mday), bcd(local.tm_mon + 1), bcd(local.tm_year % 100)};
+            return memory.writeRam(IopMemory::physicalAddress(address), clock.data(), clock.size());
+        }
+
         bool dispatchImport(uint16_t ordinal, IopCpuState &cpu)
         {
             const uint32_t a0 = cpu.gpr[4];
@@ -293,6 +313,10 @@ namespace ps2x::iop::detail
 
             case 13: // sceCdDiskReady
                 cpu.gpr[2] = kCdvdReadyComplete;
+                return true;
+
+            case 24: // sceCdReadClock: the memory card driver (MC2_D.IRX) reads it to date the files it writes
+                cpu.gpr[2] = writeClock(a0) ? 1u : 0u;
                 return true;
 
             case 28: // sceCdStatus

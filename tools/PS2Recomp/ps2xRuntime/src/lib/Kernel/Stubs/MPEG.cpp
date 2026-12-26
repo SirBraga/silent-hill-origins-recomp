@@ -32,6 +32,12 @@ namespace ps2_stubs
 {
     namespace
     {
+        bool mpegTrace()
+        {
+            static const bool enabled = std::getenv("PS2X_MPEG_TRACE") != nullptr;
+            return enabled;
+        }
+
         struct MpegDecodedFrame
         {
             int width = 0;
@@ -1927,7 +1933,7 @@ namespace ps2_stubs
                         }
                         for (size_t k = items->size(); k > index; --k)
                             g_mpegRetry.push_front((*items)[k - 1]);
-                        if (std::getenv("PS2X_MPEG_TRACE"))
+                        if (mpegTrace())
                         {
                             static unsigned s_ref = 0;
                             if ((++s_ref % 50u) == 1u)
@@ -1954,7 +1960,7 @@ namespace ps2_stubs
                         std::fwrite(hdr, sizeof(hdr), 1, cbDump);
                         std::fwrite(rdram + (ev.dataAddr & PS2_RAM_MASK), 1, ev.len, cbDump);
                     }
-                    if (std::getenv("PS2X_MPEG_TRACE"))
+                    if (mpegTrace())
                     {
                         static unsigned s_acc = 0;
                         if ((++s_acc % 200u) == 0u)
@@ -2048,12 +2054,6 @@ namespace ps2_stubs
             return count++ < 40u;
         }
 
-        bool mpegTrace()
-        {
-            static const bool enabled = std::getenv("PS2X_MPEG_TRACE") != nullptr;
-            return enabled;
-        }
-
         bool toIpuDmaActive(PS2Runtime *runtime)
         {
             return (runtime->memory().readIORegister(kD4Chcr) & kChcrStr) != 0u;
@@ -2084,7 +2084,8 @@ namespace ps2_stubs
                     const uint8_t *src = getConstMemPtr(rdram, cur);
                     if (!src || chunk == 0u)
                         break;
-                    if (const char *dumpPath = std::getenv("PS2X_MPEG_DUMP"))
+                    static const char *const dumpPath = std::getenv("PS2X_MPEG_DUMP");
+                    if (dumpPath)
                     {
                         // Diagnostic: append the exact bitstream handed to the decoder.
                         if (FILE *f = std::fopen(dumpPath, "ab"))
@@ -2257,7 +2258,8 @@ namespace ps2_stubs
 
             const uint32_t width = static_cast<uint32_t>(frame.width);
             const uint32_t height = static_cast<uint32_t>(frame.height);
-            if (const char *dump = std::getenv("PS2X_MPEG_PIC_DUMP"))
+            static const char *const dump = std::getenv("PS2X_MPEG_PIC_DUMP");
+            if (dump)
             {
                 // Diagnostic: last decoded picture (linear RGB) as PPM, plus guest address.
                 if (FILE *f = std::fopen(dump, "wb"))

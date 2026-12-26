@@ -31,6 +31,11 @@
 #include <sstream>
 #include <utility>
 
+// What the last RPC cost, in IOP cycles, and how far it left the IOP ahead of the EE. EE thread only; read by the EE side
+// (Kernel/Syscalls/RPC.cpp) right after the call.
+uint64_t g_ps2xIopRpcAheadCycles = 0u;
+uint64_t g_ps2xIopRpcRanCycles = 0u;
+
 namespace ps2x::iop::detail
 {
     namespace
@@ -45,6 +50,7 @@ namespace ps2x::iop::detail
         constexpr uint32_t kRpcThreadStackTop = kCallStackBase + kCallStackSize;
         constexpr uint32_t kCallStackCapacity = (kCallStackLimit - kCallStackBase) / kCallStackSize - 1u;
         constexpr uint64_t kCdvdCompletionCycles = 128u;
+        constexpr uint64_t kMaxAheadCycles = kIopClockHz / 10u;
 
         uint32_t physicalAddress(uint32_t address)
         {
@@ -127,6 +133,15 @@ namespace ps2x::iop::detail
             const uint32_t slot = sifCmdRing + (sifCmdRingIndex++ % kSifCmdSlotCount) * kSifCmdSlotSize;
             if (!writeRam(slot, packet, packetSize))
                 return false;
+            static const bool trace = std::getenv("PS2X_SIFDMA_TRACE") != nullptr;
+            if (trace)
+            {
+                uint32_t words[8] = {};
+                std::memcpy(words, packet, std::min(packetSize, sizeof(words)));
+                std::fprintf(stderr, "[sifcmd-ee] cid=%x cyc=%llu waiting=%zu irq=%d: %x %x %x %x %x\n", commandId,
+                             static_cast<unsigned long long>(totalCycles), pendingGuestCallbacks.size(), interruptsDeliverable() ? 1 : 0,
+                             words[3], words[4], words[5], words[6], words[7]);
+            }
             pendingGuestCallbacks.emplace(
                 totalCycles + kSifCmdDeliveryCycles,
                 ScheduledGuestCallback{handler.function, handler.gp, slot, handler.data});
@@ -187,6 +202,7 @@ namespace ps2x::iop::detail
             totalCycles = 0;
             totalInstructions = 0;
             eeCycleCarry = 0;
+            aheadCycles = 0;
             activeCpu = nullptr;
             lastError.clear();
             servicingDmaInterrupts = false;
@@ -305,18 +321,19 @@ namespace ps2x::iop::detail
 
         void traceImport(const IopImportCall &call, const CpuState &cpu)
         {
-            // PS2X_IOP_TRACE=<base_hex>:<size_hex> loga imports chamados de dentro desse range (por $ra).
+            // PS2X_IOP_TRACE=<base_hex>:<size_hex>[:<ciclo_hex>] loga imports chamados de dentro desse range (por $ra), a partir do ciclo.
             static uint32_t s_base = 0u, s_size = 0u;
+            static unsigned long long s_from = 0u;
             static bool s_init = false;
             static unsigned s_count = 0u;
             if (!s_init)
             {
                 s_init = true;
                 if (const char *env = std::getenv("PS2X_IOP_TRACE"))
-                    std::sscanf(env, "%x:%x", &s_base, &s_size);
+                    std::sscanf(env, "%x:%x:%llx", &s_base, &s_size, &s_from);
             }
             const uint32_t ra = cpu.gpr[31];
-            if (s_size == 0u || ra < s_base || ra >= s_base + s_size || s_count++ > 200000u)
+            if (s_size == 0u || totalCycles < s_from || ra < s_base || ra >= s_base + s_size || s_count++ > 200000u)
                 return;
             char buf[200];
             std::snprintf(buf, sizeof(buf), "[iop-trace] cyc=%llu thr=%d %s:%u ra=0x%x a0=0x%x a1=0x%x a2=0x%x a3=0x%x",
@@ -758,7 +775,7 @@ namespace ps2x::iop::detail
                         s.blocks[entry] = nullptr;
                 }
 #if defined(PS2X_IOP_RECOMPILED_AVAILABLE)
-            const RecompiledBlock *blocks = disabled ? nullptr : findRecompiledModule(module.base, textSize, hash);
+            const RecompiledBlock *blocks = disabled ? nullptr : findRecompiledModule(module.base, text, hash);
             if (!blocks)
             {
                 if (!disabled)
@@ -1054,6 +1071,7 @@ namespace ps2x::iop::detail
             // ~1 s of IOP time so a handler waiting on something that never comes is reported.
             constexpr uint64_t kSlice = 4096u;
             constexpr uint64_t kLimit = kIopClockHz;
+            const uint64_t began = totalCycles;
             uint64_t ran = 0;
             uint32_t result = 0;
             for (;;)
@@ -1079,6 +1097,8 @@ namespace ps2x::iop::detail
                 ran += kSlice;
             }
             kernel.destroyThread(id);
+            rpcRan += totalCycles - began;
+            aheadCycles = std::min(aheadCycles + (totalCycles - began), kMaxAheadCycles);
             return result;
         }
 
@@ -1426,6 +1446,8 @@ namespace ps2x::iop::detail
         uint64_t totalCycles = 0;
         uint64_t totalInstructions = 0;
         uint64_t eeCycleCarry = 0;
+        uint64_t rpcRan = 0u;      // by the RPC being handled
+        uint64_t aheadCycles = 0u; // run by threaded RPCs before the EE's clock got there
         bool inRunCycles = false;
         CpuState *activeCpu = nullptr;
         std::string lastError;
@@ -1482,14 +1504,35 @@ namespace ps2x::iop::detail
             m_impl->eeCycleCarry = total;
             return;
         }
-        const uint64_t iopCycles = total / 8u;
+        uint64_t iopCycles = total / 8u;
         m_impl->eeCycleCarry = total % 8u;
+        // A threaded RPC ran the IOP ahead of the EE's clock. Without giving that time back the IOP, and the SPU2 with
+        // it, gains on the game: 1.75 times too fast in the save menu, which polls the memory card all the time.
+        // One cycle in eight still runs, so that requests sent meanwhile are answered.
+        // The slower IOP answers the sound driver later, which sho_door_sound.cpp waits for: turning off only that wait
+        // (SHO_SOUND_START_WAIT=0) was not tested.
+        // PS2X_IOP_RPC_PAYBACK=0 restores the old behaviour.
+        static const bool payback = []
+        {
+            const char *env = std::getenv("PS2X_IOP_RPC_PAYBACK");
+            return !env || env[0] != '0';
+        }();
+        if (payback && m_impl->aheadCycles != 0u)
+        {
+            const uint64_t paid = std::min(m_impl->aheadCycles, iopCycles - iopCycles / 8u);
+            m_impl->aheadCycles -= paid;
+            iopCycles -= paid;
+        }
         m_impl->runCycles(iopCycles);
     }
 
     RpcResult IopEmulator::handleRpc(const RpcRequest &request)
     {
-        return m_impl->rpc.handleRpc(request, *m_impl);
+        m_impl->rpcRan = 0u;
+        RpcResult result = m_impl->rpc.handleRpc(request, *m_impl);
+        g_ps2xIopRpcAheadCycles = m_impl->aheadCycles;
+        g_ps2xIopRpcRanCycles = m_impl->rpcRan;
+        return result;
     }
 
     bool IopEmulator::deliverSifCommand(uint32_t commandId, const void *packet, size_t packetSize)
@@ -1525,6 +1568,24 @@ namespace ps2x::iop::detail
 
     bool IopEmulator::writeMemory(uint32_t address, const void *source, size_t size)
     {
+        // The sound driver's voices (RWA.IRX, 0x27AF0 from its base), 0x20 bytes each: request (1 stop, 2 start, 3 playing,
+        // 4 releasing), start address...
+        static const bool trace = std::getenv("PS2X_SIFDMA_TRACE") != nullptr;
+        constexpr uint32_t kVoiceState = 0x6DDF0u;
+        if (trace && IopMemory::physicalAddress(address) == kVoiceState && size >= 0x680u)
+        {
+            std::string text;
+            for (uint32_t voice = 0; voice < 4u; ++voice)
+            {
+                uint32_t sent[2], held[2];
+                std::memcpy(sent, static_cast<const uint8_t *>(source) + voice * 0x20u, sizeof(sent));
+                (void)m_impl->memory.readRam(kVoiceState + voice * 0x20u, held, sizeof(held));
+                char part[64];
+                std::snprintf(part, sizeof(part), " %x@%x<-%x@%x", sent[0], sent[1], held[0], held[1]);
+                text += part;
+            }
+            std::fprintf(stderr, "[voices-ee] cyc=%llu%s\n", static_cast<unsigned long long>(m_impl->totalCycles), text.c_str());
+        }
         return isMemoryRange(address, size) &&
                m_impl->memory.writeRam(address, source, size);
     }

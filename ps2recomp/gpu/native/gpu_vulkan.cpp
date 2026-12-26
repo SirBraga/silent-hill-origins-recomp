@@ -36,14 +36,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <map>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 
 #if !defined(_WIN32)
 #include <dlfcn.h>
+#include <unistd.h>
 #endif
 
 namespace gpu
@@ -259,7 +262,7 @@ namespace gpu
             std::mutex mutex;
             VkPipeline variants[3][2][6] = {}; // primitive class, with input, depth state (without extended dynamic state)
             ~VulkanPipeline() override;
-            VkPipeline get(Primitive primitive, bool withInput, uint32_t depthKey = 0);
+            VkPipeline get(Primitive primitive, bool withInput, uint32_t depthKey = 0, bool drawing = false);
         };
 
         // Uniform data (setVertexBytes/setFragmentBytes) goes into 1 MB host-visible chunks owned by the command buffer.
@@ -279,10 +282,18 @@ namespace gpu
         {
             float p[3][2];
             uint32_t corners = 3;
-            float x0() const { float v = p[0][0]; for (uint32_t i = 1; i < corners; ++i) v = std::min(v, p[i][0]); return v; }
-            float x1() const { float v = p[0][0]; for (uint32_t i = 1; i < corners; ++i) v = std::max(v, p[i][0]); return v; }
-            float y0() const { float v = p[0][1]; for (uint32_t i = 1; i < corners; ++i) v = std::min(v, p[i][1]); return v; }
-            float y1() const { float v = p[0][1]; for (uint32_t i = 1; i < corners; ++i) v = std::max(v, p[i][1]); return v; }
+            float x0, y0, x1, y1;           // its box
+            uint32_t cx0, cy0, cx1, cy1;    // the cells it touches (OverlapRun)
+            void bound()
+            {
+                x0 = x1 = p[0][0];
+                y0 = y1 = p[0][1];
+                for (uint32_t i = 1; i < corners; ++i)
+                {
+                    x0 = std::min(x0, p[i][0]); x1 = std::max(x1, p[i][0]);
+                    y0 = std::min(y0, p[i][1]); y1 = std::max(y1, p[i][1]);
+                }
+            }
         };
 
         // True when the interiors of a and b share area. Triangles: separating axes along the six edge normals, with
@@ -290,7 +301,10 @@ namespace gpu
         bool shapesOverlap(const Shape &a, const Shape &b)
         {
             if (a.corners != 3 || b.corners != 3)
-                return a.x0() - 1.0f < b.x1() + 1.0f && b.x0() - 1.0f < a.x1() + 1.0f && a.y0() - 1.0f < b.y1() + 1.0f && b.y0() - 1.0f < a.y1() + 1.0f;
+                return a.x0 - 1.0f < b.x1 + 1.0f && b.x0 - 1.0f < a.x1 + 1.0f && a.y0 - 1.0f < b.y1 + 1.0f && b.y0 - 1.0f < a.y1 + 1.0f;
+            // Boxes apart: nothing shared, and most neighbours in a mesh end here.
+            if (a.x1 <= b.x0 || b.x1 <= a.x0 || a.y1 <= b.y0 || b.y1 <= a.y0)
+                return false;
             for (const Shape *s : {&a, &b})
                 for (int e = 0; e < 3; ++e)
                 {
@@ -310,9 +324,7 @@ namespace gpu
             return true;
         }
 
-        // The primitives of the current run, found through 16-pixel cells. Small shapes (mesh triangles) are kept per
-        // cell and tested exactly; large ones (full-screen effects, a flashlight cone) only mark their cells: anything
-        // else in those cells counts as overlapping, which costs a barrier at most and keeps the bookkeeping cheap.
+        // The primitives of the current run, found through 16-pixel cells and tested exactly.
         class OverlapRun
         {
         public:
@@ -322,70 +334,52 @@ namespace gpu
                 if (++generation == 0u)
                 {
                     for (auto &c : cells)
-                        c.generation = c.big = 0u;
+                        c.generation = 0u;
                     generation = 1u;
                 }
             }
-            bool overlaps(const Shape &s)
+            // Puts s in the run and returns true, or leaves the run as it is and returns false when s overlaps it.
+            bool add(Shape &s)
             {
-                const bool large = cellCount(s) > kLarge;
-                return !visit(s, [&](Cell &c) {
-                    if (c.generation != generation)
-                        return true;
-                    if (c.big == generation || large)
-                        return c.shapes.empty() && c.big != generation;
-                    for (uint32_t index : c.shapes)
-                        if (shapesOverlap(shapes[index], s))
-                            return false;
-                    return true;
-                });
-            }
-            void add(const Shape &s)
-            {
-                const bool large = cellCount(s) > kLarge;
-                const uint32_t index = uint32_t(shapes.size());
-                if (!large)
-                    shapes.push_back(s);
-                visit(s, [&](Cell &c) {
-                    if (c.generation != generation)
+                s.bound();
+                s.cx0 = cellOf(s.x0 - 1.0f), s.cx1 = cellOf(s.x1 + 1.0f), s.cy0 = cellOf(s.y0 - 1.0f), s.cy1 = cellOf(s.y1 + 1.0f);
+                for (uint32_t y = s.cy0; y <= s.cy1; ++y)
+                    for (uint32_t x = s.cx0; x <= s.cx1; ++x)
                     {
-                        c.generation = generation;
-                        c.shapes.clear();
+                        const Cell &c = cells[y * kCells + x];
+                        if (c.generation != generation)
+                            continue;
+                        for (const uint32_t index : c.shapes)
+                            if (shapesOverlap(shapes[index], s))
+                                return false;
                     }
-                    if (large)
-                        c.big = generation;
-                    else
+                const uint32_t index = uint32_t(shapes.size());
+                shapes.push_back(s);
+                for (uint32_t y = s.cy0; y <= s.cy1; ++y)
+                    for (uint32_t x = s.cx0; x <= s.cx1; ++x)
+                    {
+                        Cell &c = cells[y * kCells + x];
+                        if (c.generation != generation)
+                        {
+                            c.generation = generation;
+                            c.shapes.clear();
+                        }
                         c.shapes.push_back(index);
-                    return true;
-                });
+                    }
+                return true;
             }
 
         private:
             static constexpr uint32_t kCells = 128; // 16-pixel cells over 2048x2048
-            static constexpr uint32_t kLarge = ~0u; // cells (any limit made more barriers than it saved: exact tests for all)
             struct Cell
             {
-                uint32_t generation = 0, big = 0;
+                uint32_t generation = 0;
                 std::vector<uint32_t> shapes;
             };
             std::vector<Cell> cells = std::vector<Cell>(kCells * kCells);
             std::vector<Shape> shapes;
             uint32_t generation = 0;
             static uint32_t cellOf(float c) { return uint32_t(std::clamp(int(std::floor(c / 16.0f)), 0, int(kCells) - 1)); }
-            static uint32_t cellCount(const Shape &s)
-            {
-                return (cellOf(s.x1() + 1.0f) - cellOf(s.x0() - 1.0f) + 1u) * (cellOf(s.y1() + 1.0f) - cellOf(s.y0() - 1.0f) + 1u);
-            }
-            // Calls f on each cell of s while it returns true; false when f stopped early.
-            template <typename F> bool visit(const Shape &s, F &&f)
-            {
-                const uint32_t cx0 = cellOf(s.x0() - 1.0f), cx1 = cellOf(s.x1() + 1.0f), cy0 = cellOf(s.y0() - 1.0f), cy1 = cellOf(s.y1() + 1.0f);
-                for (uint32_t y = cy0; y <= cy1; ++y)
-                    for (uint32_t x = cx0; x <= cx1; ++x)
-                        if (!f(cells[y * kCells + x]))
-                            return false;
-                return true;
-            }
         };
 
         class VulkanRenderEncoder final : public RenderEncoder
@@ -649,6 +643,15 @@ namespace gpu
             std::deque<std::function<void()>> compileQueue;
             std::thread compileThread;
 
+            // Compiled pipelines kept between runs (pipeline cache file). The compile thread writes it.
+            VkPipelineCache pipelineCache = VK_NULL_HANDLE;
+            std::filesystem::path pipelineCacheFile; // empty: not kept
+            std::atomic<bool> pipelineCacheDirty{false};
+            uint64_t pipelineCacheHash = 0; // of what the file holds
+            uint32_t pipelineCacheFailures = 0; // writes that failed in a row
+            void openPipelineCache();
+            void savePipelineCache();
+
             ~VulkanDevice() override
             {
                 if (device)
@@ -660,12 +663,16 @@ namespace gpu
                 retireReady.notify_all();
                 if (retireThread.joinable())
                     retireThread.join();
+                std::deque<std::function<void()>> unwanted; // nobody is left to draw with them
                 {
                     std::lock_guard<std::mutex> lock(compileMutex);
+                    unwanted.swap(compileQueue);
                 }
                 compileReady.notify_all();
                 if (compileThread.joinable())
                     compileThread.join();
+                if (pipelineCache)
+                    vkDestroyPipelineCache(device, pipelineCache, nullptr);
                 // Device-level objects; textures and buffers still referenced elsewhere are leaked with the process.
                 if (device)
                 {
@@ -735,14 +742,36 @@ namespace gpu
                             vkDestroyPipeline(owner->device, p, nullptr);
         }
 
-        VkPipeline VulkanPipeline::get(Primitive primitive, bool withInput, uint32_t depthKey)
+        // PS2X_GS_VULKAN_PIPELINE_LOG=1: every pipeline built, how long it took and whether a draw waited for it.
+        void logPipelineBuild(const PipelineDesc &desc, Primitive primitive, bool withInput, bool drawing, double ms)
+        {
+            struct Total { unsigned count = 0; double ms = 0.0, worst = 0.0; };
+            static std::mutex mutex;
+            static Total totals[2]; // prepared ahead, built while drawing
+            std::lock_guard<std::mutex> lock(mutex);
+            Total &t = totals[drawing ? 1 : 0];
+            ++t.count;
+            t.ms += ms;
+            t.worst = std::max(t.worst, ms);
+            std::fprintf(stderr, "[pipeline] %s %.2f ms %s%s primitive=%d input=%d | while drawing: %u, %.1f ms, worst %.1f | ahead: %u, %.1f ms, worst %.1f\n", drawing ? "DRAW" : "ahead", ms,
+                         desc.fragment.c_str(), desc.specialized ? " (specialized)" : "", int(primitive), withInput ? 1 : 0, totals[1].count, totals[1].ms, totals[1].worst, totals[0].count,
+                         totals[0].ms, totals[0].worst);
+        }
+
+        VkPipeline VulkanPipeline::get(Primitive primitive, bool withInput, uint32_t depthKey, bool drawing)
         {
             if (owner->dynamicDepth)
                 depthKey = 0;
             std::lock_guard<std::mutex> lock(mutex);
             VkPipeline &slot = variants[int(primitive)][withInput ? 1 : 0][depthKey];
             if (!slot)
+            {
+                static const bool log = std::getenv("PS2X_GS_VULKAN_PIPELINE_LOG") != nullptr;
+                const double begin = log ? hostSeconds() : 0.0;
                 slot = owner->buildPipeline(*this, primitive, withInput, depthKey);
+                if (log)
+                    logPipelineBuild(desc, primitive, withInput, drawing, (hostSeconds() - begin) * 1e3);
+            }
             return slot;
         }
 
@@ -891,7 +920,15 @@ namespace gpu
                 VkPhysicalDeviceFeatures2 features2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
                 features2.pNext = &query;
                 vkGetPhysicalDeviceFeatures2(physical, &features2);
-                if (query.rasterizationOrderColorAttachmentAccess && !std::getenv("PS2X_GS_VULKAN_NO_RASTER_ORDER"))
+                // Off on Windows unless asked for: the only desktop drivers there with the extension are AMD's, and players
+                // with Radeon cards (Polaris to RDNA 4) reported most textures missing, while the barrier path below, the
+                // one every other card takes, draws them. PS2X_GS_VULKAN_RASTER_ORDER=1 brings it back for a comparison.
+#if defined(_WIN32)
+                const bool wantOrder = std::getenv("PS2X_GS_VULKAN_RASTER_ORDER") != nullptr;
+#else
+                const bool wantOrder = !std::getenv("PS2X_GS_VULKAN_NO_RASTER_ORDER");
+#endif
+                if (query.rasterizationOrderColorAttachmentAccess && wantOrder)
                 {
                     rasterOrder = true;
                     order.rasterizationOrderColorAttachmentAccess = VK_TRUE;
@@ -937,6 +974,7 @@ namespace gpu
             if (!check(vkCreatePipelineLayout(device, &layoutInfo, nullptr, &pipelineLayout), "vkCreatePipelineLayout"))
                 return false;
 
+            openPipelineCache();
             retireThread = std::thread([this] { retireLoop(); });
             compileThread = std::thread([this] { compileLoop(); });
 
@@ -1250,6 +1288,15 @@ namespace gpu
                     VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
                     info.codeSize = kSpirvBlobs[i].size;
                     info.pCode = kSpirvBlobs[i].code;
+                    // PS2X_GS_VULKAN_SHADER_SALT=<number> (diagnostic): another generator number in the SPIR-V header, so
+                    // the driver's own disk cache does not know the shader and compile times are those of a first run.
+                    std::vector<uint32_t> salted;
+                    if (const char *salt = std::getenv("PS2X_GS_VULKAN_SHADER_SALT"); salt && info.codeSize >= 20u)
+                    {
+                        salted.assign(info.pCode, info.pCode + info.codeSize / 4u);
+                        salted[2] = uint32_t(std::strtoul(salt, nullptr, 0));
+                        info.pCode = salted.data();
+                    }
                     check(vkCreateShaderModule(device, &info, nullptr, &entry), "vkCreateShaderModule");
                     return entry;
                 }
@@ -1291,14 +1338,25 @@ namespace gpu
             out->readsDestination = desc.fragment == "fragmentMain" || desc.fragment == "shuffleFragment";
             if (!out->vertex || !out->fragment)
                 return nullptr;
-            // Triangles are what almost everything draws: built now, so a failure shows here.
-            if (!out->get(Primitive::Triangle, out->readsDestination && desc.color != Format::Invalid))
+            // Triangles are what almost everything draws: built now, so a failure shows here. The kind of pass is the one
+            // it will be drawn in: every RGBA8 target can be read as the pixel being drawn (newTexture), whether this
+            // shader does so or not, and a window's image (BGRA8) cannot.
+            if (!out->get(Primitive::Triangle, desc.color == Format::RGBA8))
                 return nullptr;
             return out;
         }
 
         void VulkanDevice::pipelineAsync(const PipelineDesc &desc, std::function<void(PipelineRef)> ready)
         {
+            // PS2X_GS_SYNC_PIPELINES=1 (diagnostic): compiled here and now. In the background, how many draws go through the
+            // stand-in shader, which rounds blending differently, depends on the compiler's speed: two replays of one dump
+            // are then only comparable bit by bit with this. It stutters in the game.
+            static const bool compileNow = std::getenv("PS2X_GS_SYNC_PIPELINES") != nullptr;
+            if (compileNow)
+            {
+                ready(pipeline(desc));
+                return;
+            }
             {
                 std::lock_guard<std::mutex> lock(compileMutex);
                 compileQueue.push_back([this, desc, ready = std::move(ready)] { ready(pipeline(desc)); });
@@ -1313,9 +1371,17 @@ namespace gpu
                 std::function<void()> job;
                 {
                     std::unique_lock<std::mutex> lock(compileMutex);
-                    compileReady.wait(lock, [&] { return !compileQueue.empty() || stopping; });
+                    // Five seconds without a new pipeline: a good time to write the cache file (the game is often closed
+                    // by ending its process, so it cannot wait for the end).
+                    const bool woken = compileReady.wait_for(lock, std::chrono::seconds(5), [&] { return !compileQueue.empty() || stopping; });
                     if (compileQueue.empty())
-                        return;
+                    {
+                        lock.unlock();
+                        savePipelineCache();
+                        if (woken)
+                            return;
+                        continue;
+                    }
                     job = std::move(compileQueue.front());
                     compileQueue.pop_front();
                 }
@@ -1411,9 +1477,171 @@ namespace gpu
             info.layout = pipelineLayout;
             info.renderPass = renderPass(color, depth, Load::Load, Load::Load, withInput && color != VK_FORMAT_UNDEFINED);
             VkPipeline out = VK_NULL_HANDLE;
-            if (!check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &out), "vkCreateGraphicsPipelines"))
+            if (!check(vkCreateGraphicsPipelines(device, pipelineCache, 1, &info, nullptr, &out), "vkCreateGraphicsPipelines"))
                 std::fprintf(stderr, "[native-gs] vulkan: pipeline %s/%s\n", desc.vertex.c_str(), desc.fragment.c_str());
+            pipelineCacheDirty.store(true, std::memory_order_relaxed);
             return out;
+        }
+
+        // The pipeline cache file: this header, then the data as the driver gave it. The driver checks its own header, but
+        // not all of them survive a damaged body, hence the size and the hash.
+        struct PipelineCacheHeader
+        {
+            char magic[8];
+            uint32_t driverVersion, reserved;
+            uint64_t size, hash;
+        };
+        constexpr char kPipelineCacheMagic[8] = {'P', '2', 'X', 'V', 'K', 'P', 'C', '1'};
+        constexpr uint64_t kPipelineCacheLimit = 256ull << 20;
+
+        uint64_t hashBytes(const std::vector<uint8_t> &data)
+        {
+            uint64_t hash = 0xCBF29CE484222325ull;
+            for (uint8_t byte : data)
+                hash = (hash ^ byte) * 0x100000001B3ull;
+            return hash;
+        }
+
+        std::FILE *openFile(const std::filesystem::path &path, bool write)
+        {
+#if defined(_WIN32)
+            return _wfopen(path.c_str(), write ? L"wb" : L"rb");
+#else
+            return std::fopen(path.c_str(), write ? "wb" : "rb");
+#endif
+        }
+
+        // The folder this module was loaded from.
+        std::filesystem::path moduleFolder()
+        {
+#if defined(_WIN32)
+            HMODULE module = nullptr;
+            wchar_t path[1024];
+            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&moduleFolder), &module))
+                return {};
+            const DWORD length = GetModuleFileNameW(module, path, DWORD(std::size(path)));
+            return length != 0 && length < std::size(path) ? std::filesystem::path(path).parent_path() : std::filesystem::path();
+#else
+            Dl_info info{};
+            return dladdr(reinterpret_cast<void *>(&moduleFolder), &info) && info.dli_fname ? std::filesystem::path(info.dli_fname).parent_path() : std::filesystem::path();
+#endif
+        }
+
+        // The cache file sits next to this module, one per GPU. PS2X_GS_VULKAN_CACHE_DIR=<folder> puts it elsewhere;
+        // PS2X_GS_VULKAN_NO_CACHE=1 neither reads nor writes it. A file that is missing, damaged, or from another GPU or
+        // driver only means starting empty.
+        void VulkanDevice::openPipelineCache()
+        {
+            std::vector<uint8_t> data;
+            if (!std::getenv("PS2X_GS_VULKAN_NO_CACHE"))
+            {
+#if defined(_WIN32)
+                const wchar_t *wanted = _wgetenv(L"PS2X_GS_VULKAN_CACHE_DIR"); // wide: a narrow path with accents throws
+#else
+                const char *wanted = std::getenv("PS2X_GS_VULKAN_CACHE_DIR");
+#endif
+                const std::filesystem::path folder = wanted && wanted[0] ? std::filesystem::path(wanted) : moduleFolder();
+                char name[64];
+                std::snprintf(name, sizeof name, "vulkan-pipelines-%04x-%04x.bin", properties.vendorID, properties.deviceID);
+                if (!folder.empty())
+                    pipelineCacheFile = folder / name;
+            }
+            const char *state = pipelineCacheFile.empty() ? "off" : "new";
+            if (std::FILE *f = pipelineCacheFile.empty() ? nullptr : openFile(pipelineCacheFile, false))
+            {
+                state = "ignored (damaged, or from another GPU or driver)";
+                PipelineCacheHeader header{};
+                if (std::fread(&header, sizeof header, 1, f) == 1 && std::memcmp(header.magic, kPipelineCacheMagic, sizeof header.magic) == 0 &&
+                    header.driverVersion == properties.driverVersion && header.size >= sizeof(VkPipelineCacheHeaderVersionOne) && header.size <= kPipelineCacheLimit)
+                {
+                    data.resize(size_t(header.size));
+                    VkPipelineCacheHeaderVersionOne driver{};
+                    const bool whole = std::fread(data.data(), 1, data.size(), f) == data.size() && std::fgetc(f) == EOF && hashBytes(data) == header.hash;
+                    std::memcpy(&driver, data.data(), sizeof driver);
+                    if (whole && driver.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE && driver.vendorID == properties.vendorID && driver.deviceID == properties.deviceID &&
+                        std::memcmp(driver.pipelineCacheUUID, properties.pipelineCacheUUID, VK_UUID_SIZE) == 0)
+                    {
+                        state = "loaded";
+                        pipelineCacheHash = header.hash;
+                    }
+                    else
+                        data.clear();
+                }
+                std::fclose(f);
+            }
+            VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+            info.initialDataSize = data.size();
+            info.pInitialData = data.empty() ? nullptr : data.data();
+            if (vkCreatePipelineCache(device, &info, nullptr, &pipelineCache) != VK_SUCCESS)
+            {
+                state = "ignored (the driver refused it)";
+                pipelineCache = VK_NULL_HANDLE;
+                pipelineCacheHash = 0;
+                info.initialDataSize = 0;
+                info.pInitialData = nullptr;
+                if (vkCreatePipelineCache(device, &info, nullptr, &pipelineCache) != VK_SUCCESS)
+                    pipelineCache = VK_NULL_HANDLE; // allowed: pipelines are then built without one
+            }
+            std::fprintf(stderr, "[native-gs] vulkan: pipeline cache %s (%zu KB)\n", state, data.size() / 1024u);
+        }
+
+        // Written to a file of this process's own and renamed over the old one, so a reader (or a crash halfway) never
+        // meets half a file. Compile thread only.
+        void VulkanDevice::savePipelineCache()
+        {
+            if (!pipelineCacheDirty.exchange(false, std::memory_order_relaxed) || !pipelineCache || pipelineCacheFile.empty())
+                return;
+            size_t size = 0;
+            if (vkGetPipelineCacheData(device, pipelineCache, &size, nullptr) != VK_SUCCESS || size == 0 || size > kPipelineCacheLimit)
+                return;
+            std::vector<uint8_t> data(size);
+            const VkResult result = vkGetPipelineCacheData(device, pipelineCache, &size, data.data());
+            if (result == VK_INCOMPLETE)
+                pipelineCacheDirty.store(true, std::memory_order_relaxed); // it grew in between: next time
+            if (result != VK_SUCCESS)
+                return;
+            data.resize(size);
+            const uint64_t hash = hashBytes(data);
+            if (hash == pipelineCacheHash)
+                return;
+            PipelineCacheHeader header{};
+            std::memcpy(header.magic, kPipelineCacheMagic, sizeof header.magic);
+            header.driverVersion = properties.driverVersion;
+            header.size = data.size();
+            header.hash = hash;
+#if defined(_WIN32)
+            const unsigned long process = GetCurrentProcessId();
+#else
+            const unsigned long process = (unsigned long)getpid();
+#endif
+            std::filesystem::path temporary = pipelineCacheFile;
+            temporary += "." + std::to_string(process) + ".tmp";
+            std::error_code error;
+            bool written = false;
+            if (std::FILE *f = openFile(temporary, true))
+            {
+                written = std::fwrite(&header, sizeof header, 1, f) == 1 && std::fwrite(data.data(), 1, data.size(), f) == data.size();
+                written = std::fclose(f) == 0 && written;
+            }
+            if (written)
+            {
+                std::filesystem::rename(temporary, pipelineCacheFile, error);
+                written = !error;
+            }
+            if (written)
+            {
+                pipelineCacheHash = hash;
+                pipelineCacheFailures = 0;
+                return;
+            }
+            std::filesystem::remove(temporary, error);
+            // Another copy of the game (or an antivirus) may have the file open right now; a folder that cannot be
+            // written stays that way.
+            pipelineCacheDirty.store(true, std::memory_order_relaxed);
+            if (++pipelineCacheFailures < 3u)
+                return;
+            std::fprintf(stderr, "[native-gs] vulkan: the pipeline cache could not be written; not trying again\n");
+            pipelineCacheFile.clear();
         }
 
         // ------------------------------------------------------------------------------------------- command buffers
@@ -1643,7 +1871,7 @@ namespace gpu
         {
             VulkanDevice &d = *owner->owner;
             const uint32_t depthKey = uint32_t(depth.compare) + (depth.write ? 3u : 0u);
-            const VkPipeline wanted = pipeline->get(primitive, withInput, depthKey);
+            const VkPipeline wanted = pipeline->get(primitive, withInput, depthKey, true);
             if (wanted != boundPipeline)
             {
                 vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, wanted);
@@ -1753,15 +1981,15 @@ namespace gpu
                 shape.corners = per;
                 for (uint32_t v = 0; v < per; ++v)
                     std::memcpy(&shape.p[v][0], vertices + size_t(first + at + v) * 32u, sizeof(float) * 2);
-                if (run.overlaps(shape))
+                if (!run.add(shape))
                 {
                     fence();
                     vkCmdDraw(cb, at - runStart, 1, first + runStart, 0);
                     ++runs;
                     runStart = at;
                     run.begin();
+                    run.add(shape);
                 }
-                run.add(shape);
             }
             fence();
             vkCmdDraw(cb, count - runStart, 1, first + runStart, 0);

@@ -13,18 +13,19 @@
 
 // Function: sub_002A8EC0
 // Address: 0x2a8ec0 - 0x2a8ed0
-void sub_002A8EC0_0x2a8ec0(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {
+void sub_002A8EC0_0x2a8ec0(uint8_t* __restrict rdram, R5900Context* __restrict ctx, PS2Runtime *runtime) {
+    PS2X_EE_FRAME;
 #ifdef PS2_FUNCTION_LOG_TRACKER
     PS_LOG_ENTRY("sub_002A8EC0_0x2a8ec0");
 #endif
 
-    ctx->pc = 0x2a8ec0u;
+    PS2X_PC(0x2a8ec0u);
 
     // 0x2a8ec0: 0x44800000  mtc1        $zero, $f0
-    ctx->pc = 0x2a8ec0u;
+    PS2X_PC(0x2a8ec0u);
     { uint32_t bits = GPR_U32(ctx, 0); std::memcpy(&ctx->f[0], &bits, sizeof(bits)); }
     // 0x2a8ec4: 0x3e00008  jr          $ra
-    ctx->pc = 0x2A8EC4u;
+    PS2X_PC(0x2A8EC4u);
     {
         const uint32_t jumpTarget = GPR_U32(ctx, 31);
         ctx->pc = jumpTarget;
@@ -36,9 +37,9 @@ void sub_002A8EC0_0x2a8ec0(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtim
         return;
         #endif
     }
-    ctx->pc = 0x2A8ECCu;
+    PS2X_PC(0x2A8ECCu);
     // 0x2a8ecc: 0x0  nop
-    ctx->pc = 0x2a8eccu;
+    PS2X_PC(0x2a8eccu);
     // NOP
-    ctx->pc = 0x2a8ed0u;
+    PS2X_PC_SYNC(0x2a8ed0u);
 }

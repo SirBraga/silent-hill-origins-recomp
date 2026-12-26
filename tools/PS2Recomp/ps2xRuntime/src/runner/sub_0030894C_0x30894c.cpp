@@ -13,39 +13,36 @@
 
 // Function: sub_0030894C
 // Address: 0x30894c - 0x30895c
-void sub_0030894C_0x30894c(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {
+void sub_0030894C_0x30894c(uint8_t* __restrict rdram, R5900Context* __restrict ctx, PS2Runtime *runtime) {
+    PS2X_EE_FRAME;
 #ifdef PS2_FUNCTION_LOG_TRACKER
     PS_LOG_ENTRY("sub_0030894C_0x30894c");
 #endif
 
-    ctx->pc = 0x30894cu;
+    PS2X_PC(0x30894cu);
 
     // 0x30894c: 0x10c0ffe9  beqz        $a2, . + 4 + (-0x17 << 2)
-    ctx->pc = 0x30894Cu;
+    PS2X_PC(0x30894Cu);
     {
         const bool branch_taken_0x30894c = (GPR_U64(ctx, 6) == GPR_U64(ctx, 0));
-        ctx->pc = 0x308950u;
-        ctx->in_delay_slot = true;
-        ctx->branch_pc = 0x30894Cu;
+        PS2X_DELAY_BEGIN(0x308950u, 0x30894Cu);
         // 0x308950: 0xe0102d  daddu       $v0, $a3, $zero (Delay Slot)
         SET_GPR_U64(ctx, 2, (uint64_t)GPR_U64(ctx, 7) + (uint64_t)GPR_U64(ctx, 0));
-        ctx->in_delay_slot = false;
+        PS2X_DELAY_END();
         if (branch_taken_0x30894c) {
-            ctx->pc = 0x3088F4u;
+            PS2X_PC_SYNC(0x3088F4u);
             return;
         }
     }
-    ctx->pc = 0x308954u;
+    PS2X_PC(0x308954u);
     // 0x308954: 0x3e00008  jr          $ra
-    ctx->pc = 0x308954u;
+    PS2X_PC(0x308954u);
     {
         const uint32_t jumpTarget = GPR_U32(ctx, 31);
-        ctx->pc = 0x308958u;
-        ctx->in_delay_slot = true;
-        ctx->branch_pc = 0x308954u;
+        PS2X_DELAY_BEGIN(0x308958u, 0x308954u);
         // 0x308958: 0xad060008  sw          $a2, 0x8($t0) (Delay Slot)
         WRITE32(ADD32(GPR_U32(ctx, 8), 8), GPR_U32(ctx, 6));
-        ctx->in_delay_slot = false;
+        PS2X_DELAY_END();
         ctx->pc = jumpTarget;
         #if defined(PS2X_STRICT_RETURN_DIAGNOSTICS) && PS2X_STRICT_RETURN_DIAGNOSTICS
         (void)runtime->dispatchGuestBranch(rdram, ctx, jumpTarget, 0x308954u, 0u, PS2Runtime::GuestBranchKind::Return, "JR $ra");
@@ -55,5 +52,5 @@ void sub_0030894C_0x30894c(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtim
         return;
         #endif
     }
-    ctx->pc = 0x30895Cu;
+    PS2X_PC_SYNC(0x30895Cu);
 }

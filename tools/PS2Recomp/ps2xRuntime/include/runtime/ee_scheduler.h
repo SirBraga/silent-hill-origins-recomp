@@ -306,6 +306,11 @@ public:
         }
         return false;
     }
+    // For a loop known to do nothing but checkpoints: the clock, the cycle below which checkpointQuick() succeeds, and
+    // the effect of several of them at once (the caller keeps the clock below that limit).
+    [[nodiscard]] uint64_t cycle() const noexcept { return m_eeCycle; }
+    [[nodiscard]] uint64_t fastLimitCycle() const noexcept { return m_fastLimitCycle.load(std::memory_order_acquire); }
+    void takeQuickCheckpoints(uint64_t cycles) noexcept { m_eeCycle += cycles; }
     // EE speed: the cycles the generated code charges at its checkpoints are multiplied by this factor
     // (PS2X_EE_CYCLE_SCALE=<percent>, default 100) before they move the EE clock. 50 gives the game twice
     // the processor per vblank, which is what a doubled tick rate needs; time spent idle is not scaled.

@@ -3,6 +3,13 @@
 #include "../../ps2_iop_transport.h"
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
+#include <memory>
+
+// ps2_runtime.cpp: runs `deliver` on the EE thread once the EE's clock has moved `eeCycles` on.
+void ps2xRunAfterEeCycles(uint64_t eeCycles, std::function<void()> deliver);
+bool ps2xEeCallsWaiting() noexcept;
+extern uint64_t g_ps2xIopRpcAheadCycles, g_ps2xIopRpcRanCycles; // iop_emulator.cpp
 
 namespace ps2_syscalls
 {
@@ -517,7 +524,8 @@ namespace ps2_syscalls
         }
 
         const uint32_t serverPtr = client->server;
-        if (std::getenv("SHO_DIAG_RWA") != nullptr)
+        static const bool traceRwa = std::getenv("SHO_DIAG_RWA") != nullptr; // once: getenv is slow on Windows
+        if (traceRwa)
         {
             static uint32_t shoCallCount = 0u;
             if (shoCallCount < 128u)
@@ -550,6 +558,7 @@ namespace ps2_syscalls
         }
 
         ps2x::iop::RpcResult iopResult{};
+        bool answerLater = false;
         uint32_t completionSemaphore = static_cast<uint32_t>(client->hdr.sema_id);
         if (completionSemaphore == 0xFFFFFFFFu || completionSemaphore == 0u)
         {
@@ -572,12 +581,30 @@ namespace ps2_syscalls
 
             iopResult = PS2IopTransport::handleRpc(runtime, rdram, ctx, request);
 
-            if (iopResult.signalNowaitCompletion &&
+            // The memory card's server does a whole erase-and-write inside one request: about 17 ms of IOP time, while
+            // the EE's clock stands still. Answering at once lets the game send the next one a field later, and the IOP
+            // (the sound with it) runs further and further ahead of the game. The answer waits until the EE's clock has
+            // caught up: 8 EE cycles per IOP cycle, of which runEeCycles() gives 7/8 back.
+            // PS2X_CARD_RPC_DELAY=0 answers at once.
+            static const bool delayCard = []
+            {
+                const char *env = std::getenv("PS2X_CARD_RPC_DELAY");
+                return !env || env[0] != '0';
+            }();
+            constexpr uint32_t kCardSid = 0x8000131Cu;
+            constexpr uint64_t kLongRpcIopCycles = 36864u * 4u; // 4 ms
+            if (delayCard && sid == kCardSid && (mode & kSifRpcModeNowait) != 0u && endFunction != 0u && iopResult.handled &&
+                (g_ps2xIopRpcRanCycles > kLongRpcIopCycles || ps2xEeCallsWaiting()))
+            {
+                answerLater = true;
+            }
+
+            if (!answerLater && iopResult.signalNowaitCompletion &&
                 (mode & kSifRpcModeNowait) != 0u)
             {
                 (void)signalRpcCompletionSema(runtime, completionSemaphore);
             }
-            if (iopResult.signalCompletion)
+            if (!answerLater && iopResult.signalCompletion)
             {
                 (void)signalRpcCompletionSema(runtime, completionSemaphore);
             }
@@ -674,7 +701,8 @@ namespace ps2_syscalls
                 pushSifRpcDebugEvent(event);
             };
 
-            setReturnS32(&parent, 0);
+            if (!answerLater)
+                setReturnS32(&parent, 0);
             if (endFunction == 0u || iopResult.callbackPolicy == ps2x::iop::CallbackPolicy::Suppress)
             {
                 completeClient(parent, endFunction != 0u);
@@ -699,12 +727,23 @@ namespace ps2_syscalls
             callback.context = parent;
             callback.context.pc = callbackFunction;
             SET_GPR_U32(&callback.context, 4, endParameter);
-            SET_GPR_U32(&callback.context, 29, runtime->eeScheduler().invocationStackTop());
+            // A queued invocation gets its stack from the scheduler when it starts.
+            SET_GPR_U32(&callback.context, 29, answerLater ? 0u : runtime->eeScheduler().invocationStackTop());
             SET_GPR_U32(&callback.context, 31, 0u);
             callback.onComplete = [completeClient](const R5900Context &, R5900Context &base)
             {
                 completeClient(base, true);
             };
+            if (answerLater)
+            {
+                // As on the console, the callback runs inside the interrupt: the thread it wakes must not run before the
+                // client stops being busy (the game retries in a loop while it is). The tag keeps pending ones apart.
+                static uint64_t answers = 0u;
+                callback.kind = GuestInvocationKind::Interrupt;
+                callback.tag = 0x8000131C00000000ull | ++answers;
+                runtime->eeScheduler().queueInvocation(std::move(callback));
+                return;
+            }
             runtime->eeScheduler().invokeCurrent(std::move(callback));
         };
 
@@ -725,6 +764,20 @@ namespace ps2_syscalls
                 finishCall(&completed, parent);
             };
             runtime->eeScheduler().invokeCurrent(std::move(invocation));
+        }
+        if (answerLater)
+        {
+            auto caller = std::make_shared<R5900Context>(*ctx);
+            ps2xRunAfterEeCycles(g_ps2xIopRpcAheadCycles * 8u * 8u / 7u, [=]
+            {
+                if (iopResult.signalNowaitCompletion)
+                    (void)signalRpcCompletionSema(runtime, completionSemaphore);
+                if (iopResult.signalCompletion)
+                    (void)signalRpcCompletionSema(runtime, completionSemaphore);
+                finishCall(nullptr, *caller);
+            });
+            setReturnS32(ctx, 0);
+            return;
         }
         finishCall(nullptr, *ctx);
     }

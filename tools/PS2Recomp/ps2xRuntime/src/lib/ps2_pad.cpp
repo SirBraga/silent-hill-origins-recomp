@@ -1,7 +1,9 @@
 #include "runtime/ps2_pad.h"
 #include "ps2_host_backend.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -78,6 +80,33 @@ namespace
         return map;
     }
 
+    // PS2X_PAD_LATENCY=1: when a press or release of L1 or stick up reaches the window thread and when the console first reads
+    // it from the pad, in milliseconds of the monotonic clock (on Windows the performance counter), and the longest
+    // time between two looks at the keyboard every five seconds.
+    struct LatencyTrace
+    {
+        const char *where;
+        bool down = false;
+        double last = 0.0, longest = 0.0, reported = 0.0;
+        void see(bool now)
+        {
+            static const bool enabled = std::getenv("PS2X_PAD_LATENCY") != nullptr;
+            if (!enabled)
+                return;
+            const double t = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            longest = last > 0.0 ? std::max(longest, t - last) : 0.0;
+            last = t;
+            if (now != down)
+                std::fprintf(stderr, "[pad-latency] %s %s t=%.3f\n", where, now ? "down" : "up", t);
+            down = now;
+            if (t - reported < 5000.0)
+                return;
+            std::fprintf(stderr, "[pad-latency] %s longest gap %.1f ms\n", where, longest);
+            reported = t;
+            longest = 0.0;
+        }
+    };
+
     struct MouseState
     {
         std::atomic<bool> captured{false};
@@ -109,6 +138,8 @@ namespace
 
 void PSPadBackend::pollHostInput()
 {
+    static LatencyTrace trace{"window"};
+    trace.see(keyMap().down("l1", KEY_Q) || keyMap().down("ls_up", KEY_W));
     // 0 (zero): ask the GS module for a replayable dump of the next frames (creates the file named by
     // PS2X_GS_DUMP_REQUEST, which the module watches; see PS2X_GS_DUMP).
     if (IsKeyPressed(KEY_ZERO) || IsKeyPressed(KEY_KP_0))
@@ -294,6 +325,9 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         axis(data[4], "rs_right", KEY_L, "rs_left", KEY_J);
         axis(data[5], "rs_down", KEY_K, "rs_up", KEY_I);
     }
+
+    static LatencyTrace trace{"pad"};
+    trace.see(!(btns & PAD_L1) || data[7] == 1);
 
     btns &= ~scriptedButtons(data);
 

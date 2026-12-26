@@ -32,6 +32,7 @@ namespace gpu
     public:
         virtual ~Texture() = default;
         uint32_t width = 0, height = 0, levels = 1;
+        uint8_t alphaLow = 0, alphaHigh = 255; // what its texels' alpha stays within, when whoever filled it knows
         Format format = Format::RGBA8;
     };
     using TextureRef = std::shared_ptr<Texture>;

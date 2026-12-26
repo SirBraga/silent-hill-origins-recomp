@@ -13,32 +13,31 @@
 
 // Function: sub_00146860
 // Address: 0x146860 - 0x146878
-void sub_00146860_0x146860(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {
+void sub_00146860_0x146860(uint8_t* __restrict rdram, R5900Context* __restrict ctx, PS2Runtime *runtime) {
+    PS2X_EE_FRAME;
 #ifdef PS2_FUNCTION_LOG_TRACKER
     PS_LOG_ENTRY("sub_00146860_0x146860");
 #endif
 
-    ctx->pc = 0x146860u;
+    PS2X_PC(0x146860u);
 
     // 0x146860: 0x3c020034  lui         $v0, 0x34
-    ctx->pc = 0x146860u;
+    PS2X_PC(0x146860u);
     SET_GPR_S32(ctx, 2, (int32_t)((uint32_t)52 << 16));
     // 0x146864: 0x3c030034  lui         $v1, 0x34
-    ctx->pc = 0x146864u;
+    PS2X_PC(0x146864u);
     SET_GPR_S32(ctx, 3, (int32_t)((uint32_t)52 << 16));
     // 0x146868: 0xac448474  sw          $a0, -0x7B8C($v0)
-    ctx->pc = 0x146868u;
+    PS2X_PC(0x146868u);
     do { uint32_t _value = static_cast<uint32_t>(GPR_U32(ctx, 4)); ps2TraceGuestWrite(rdram, 0x338474u, 4u, _value, 0u, "WRITE32", ctx); FAST_WRITE32(0x338474u, _value); } while (0);
     // 0x14686c: 0x3e00008  jr          $ra
-    ctx->pc = 0x14686Cu;
+    PS2X_PC(0x14686Cu);
     {
         const uint32_t jumpTarget = GPR_U32(ctx, 31);
-        ctx->pc = 0x146870u;
-        ctx->in_delay_slot = true;
-        ctx->branch_pc = 0x14686Cu;
+        PS2X_DELAY_BEGIN(0x146870u, 0x14686Cu);
         // 0x146870: 0xac658478  sw          $a1, -0x7B88($v1) (Delay Slot)
         WRITE32(ADD32(GPR_U32(ctx, 3), 4294935672), GPR_U32(ctx, 5));
-        ctx->in_delay_slot = false;
+        PS2X_DELAY_END();
         ctx->pc = jumpTarget;
         #if defined(PS2X_STRICT_RETURN_DIAGNOSTICS) && PS2X_STRICT_RETURN_DIAGNOSTICS
         (void)runtime->dispatchGuestBranch(rdram, ctx, jumpTarget, 0x14686Cu, 0u, PS2Runtime::GuestBranchKind::Return, "JR $ra");
@@ -48,9 +47,9 @@ void sub_00146860_0x146860(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtim
         return;
         #endif
     }
-    ctx->pc = 0x146874u;
+    PS2X_PC(0x146874u);
     // 0x146874: 0x0  nop
-    ctx->pc = 0x146874u;
+    PS2X_PC(0x146874u);
     // NOP
-    ctx->pc = 0x146878u;
+    PS2X_PC_SYNC(0x146878u);
 }

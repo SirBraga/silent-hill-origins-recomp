@@ -13,25 +13,24 @@
 
 // Function: sub_00151D74
 // Address: 0x151d74 - 0x151d7c
-void sub_00151D74_0x151d74(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {
+void sub_00151D74_0x151d74(uint8_t* __restrict rdram, R5900Context* __restrict ctx, PS2Runtime *runtime) {
+    PS2X_EE_FRAME;
 #ifdef PS2_FUNCTION_LOG_TRACKER
     PS_LOG_ENTRY("sub_00151D74_0x151d74");
 #endif
 
-    ctx->pc = 0x151d74u;
+    PS2X_PC(0x151d74u);
 
     // 0x151d74: 0xc0548a0  jal         func_152280
-    ctx->pc = 0x151D74u;
+    PS2X_PC(0x151D74u);
     SET_GPR_U32(ctx, 31, 0x151D7Cu);
-    ctx->pc = 0x151D78u;
-    ctx->in_delay_slot = true;
-    ctx->branch_pc = 0x151D74u;
+    PS2X_DELAY_BEGIN(0x151D78u, 0x151D74u);
     // 0x151d78: 0xa0202d  daddu       $a0, $a1, $zero (Delay Slot)
     SET_GPR_U64(ctx, 4, (uint64_t)GPR_U64(ctx, 5) + (uint64_t)GPR_U64(ctx, 0));
-    ctx->in_delay_slot = false;
-    ctx->pc = 0x152280u;
+    PS2X_DELAY_END();
+    PS2X_PC_SYNC(0x152280u);
     if (!ps2xDirectCall(runtime, rdram, ctx, 0x152280u, 0x151D74u, 0x151D7Cu)) {
         return;
     }
-    ctx->pc = 0x151D7Cu;
+    PS2X_PC_SYNC(0x151D7Cu);
 }

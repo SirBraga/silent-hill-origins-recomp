@@ -408,6 +408,7 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_runtime.cpp
     src/lib/ps2_vif1_interpreter.cpp
     src/lib/vu/ps2_vu1_core.cpp
+    src/lib/vu/ps2_vu1_hle.cpp
     src/lib/vu/ps2_vu1_upper.cpp
     src/lib/vu/ps2_vu1_lower.cpp
     src/lib/games_database.cpp
@@ -715,8 +716,13 @@ install(DIRECTORY include/
     DESTINATION include
 )
 
-# The VU1 trace replay (fast/recompiled engine against the reference) only needs the runtime: also built without
-# the SDL_GPU backend (the Windows and x86 test builds).
+# The VU1 trace replay (fast/recompiled engine against the reference) and the VU recompiler only need the runtime: also
+# built without the SDL_GPU backend (the Windows and x86 test builds).
+if(NOT TARGET ps2x_vu1_recompile)
+    add_executable(ps2x_vu1_recompile
+        "${CMAKE_SOURCE_DIR}/../../ps2recomp/diagnostics/vu1_recompile.cpp")
+    target_link_libraries(ps2x_vu1_recompile PRIVATE ps2_runtime)
+endif()
 if(NOT TARGET ps2x_vu1_trace_replay)
     add_executable(ps2x_vu1_trace_replay
         "${CMAKE_SOURCE_DIR}/../../ps2recomp/diagnostics/vu1_trace_replay.cpp")

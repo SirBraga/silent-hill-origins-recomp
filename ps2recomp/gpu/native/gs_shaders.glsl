@@ -39,6 +39,7 @@ layout(set = 0, binding = 0, std140) uniform UniformBlock
     uint texSelf;
     uint texReplaced;
     uint nativeTexel;
+    float boundWidth, boundHeight;
 } u;
 // std140 lays scalars out tightly like the C++ struct (all 4-byte members, no vectors): the same bytes work for both.
 #endif
@@ -698,7 +699,7 @@ bool shade(vec4 destination, out vec4 result)
         }
         coordinate *= vec2(u.texScaleU, u.texScaleV);
         vec4 t;
-        const vec2 size = vec2(textureSize(TEX, 0));
+        const vec2 size = vec2(u.boundWidth, u.boundHeight); // textureSize(TEX, 0), known to the CPU: asking for it is a trip to the texture unit per pixel
         if (S(texSelf) != 0u)
         {
             // The game re-reads the frame in place (each pixel reads itself): that is the destination pixel.

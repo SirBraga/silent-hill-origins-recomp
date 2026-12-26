@@ -13,15 +13,16 @@
 
 // Function: sub_0025FE40
 // Address: 0x25fe40 - 0x25fe48
-void sub_0025FE40_0x25fe40(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {
+void sub_0025FE40_0x25fe40(uint8_t* __restrict rdram, R5900Context* __restrict ctx, PS2Runtime *runtime) {
+    PS2X_EE_FRAME;
 #ifdef PS2_FUNCTION_LOG_TRACKER
     PS_LOG_ENTRY("sub_0025FE40_0x25fe40");
 #endif
 
-    ctx->pc = 0x25fe40u;
+    PS2X_PC(0x25fe40u);
 
     // 0x25fe40: 0x3e00008  jr          $ra
-    ctx->pc = 0x25FE40u;
+    PS2X_PC(0x25FE40u);
     {
         const uint32_t jumpTarget = GPR_U32(ctx, 31);
         ctx->pc = jumpTarget;
@@ -33,5 +34,5 @@ void sub_0025FE40_0x25fe40(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtim
         return;
         #endif
     }
-    ctx->pc = 0x25FE48u;
+    PS2X_PC_SYNC(0x25FE48u);
 }

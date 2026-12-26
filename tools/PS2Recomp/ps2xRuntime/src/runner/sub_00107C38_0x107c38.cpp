@@ -13,23 +13,22 @@
 
 // Function: sub_00107C38
 // Address: 0x107c38 - 0x107c40
-void sub_00107C38_0x107c38(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {
+void sub_00107C38_0x107c38(uint8_t* __restrict rdram, R5900Context* __restrict ctx, PS2Runtime *runtime) {
+    PS2X_EE_FRAME;
 #ifdef PS2_FUNCTION_LOG_TRACKER
     PS_LOG_ENTRY("sub_00107C38_0x107c38");
 #endif
 
-    ctx->pc = 0x107c38u;
+    PS2X_PC(0x107c38u);
 
     // 0x107c38: 0x3e00008  jr          $ra
-    ctx->pc = 0x107C38u;
+    PS2X_PC(0x107C38u);
     {
         const uint32_t jumpTarget = GPR_U32(ctx, 31);
-        ctx->pc = 0x107C3Cu;
-        ctx->in_delay_slot = true;
-        ctx->branch_pc = 0x107C38u;
+        PS2X_DELAY_BEGIN(0x107C3Cu, 0x107C38u);
         // 0x107c3c: 0x8c820018  lw          $v0, 0x18($a0) (Delay Slot)
         SET_GPR_S32(ctx, 2, (int32_t)READ32(ADD32(GPR_U32(ctx, 4), 24)));
-        ctx->in_delay_slot = false;
+        PS2X_DELAY_END();
         ctx->pc = jumpTarget;
         #if defined(PS2X_STRICT_RETURN_DIAGNOSTICS) && PS2X_STRICT_RETURN_DIAGNOSTICS
         (void)runtime->dispatchGuestBranch(rdram, ctx, jumpTarget, 0x107C38u, 0u, PS2Runtime::GuestBranchKind::Return, "JR $ra");
@@ -39,5 +38,5 @@ void sub_00107C38_0x107c38(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtim
         return;
         #endif
     }
-    ctx->pc = 0x107C40u;
+    PS2X_PC_SYNC(0x107C40u);
 }
