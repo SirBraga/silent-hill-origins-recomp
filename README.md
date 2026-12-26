@@ -10,18 +10,32 @@ um programa nativo, por isso roda leve e com imagem nítida.
 
 | Sistema | Situação | Download |
 |---|---|---|
-| **Windows** 10/11 64 bits | ✅ Jogável | 👉 **[Baixar para Windows](https://github.com/SirBraga/silent-hill-origins-recomp/releases/tag/v1.0-windows)** |
-| **macOS** (Apple Silicon, M1 ou mais novo, macOS 13+) | ✅ Jogável | 👉 **[Baixar para Mac](https://github.com/SirBraga/silent-hill-origins-recomp/releases/tag/v1.0)** |
+| **Windows** 10/11 64 bits | ✅ Jogável (versão 2.0) | 👉 **[Baixar para Windows](https://github.com/SirBraga/silent-hill-origins-recomp/releases/tag/v2.0-windows)** |
+| **macOS** (Apple Silicon, M1 ou mais novo, macOS 13+) | ✅ Jogável (versão 1.0) | 👉 **[Baixar para Mac](https://github.com/SirBraga/silent-hill-origins-recomp/releases/tag/v1.0)** |
 
 Todas as versões ficam em [Releases](https://github.com/SirBraga/silent-hill-origins-recomp/releases).
 
 > **Você precisa da sua própria cópia do jogo.** Use a ISO do *Silent Hill: Origins* de PS2 americano
 > (NTSC-U, SLUS-21731). Este projeto não inclui nem distribui nenhum arquivo do jogo.
 
-## ✨ O que tem de novo
+![Página inicial do launcher](docs/img/launcher-jogar.png)
 
-- **Imagem em alta resolução:** escolha 1×, 2×, 3× ou 4× a resolução original, em qualquer tamanho de
-  janela ou em tela cheia.
+## 🚀 Novidades da 2.0 (Windows)
+
+- **Muito mais leve:** a parte mais pesada do jogo no processador, a que monta as cenas 3D, agora é código
+  nativo escrito à mão. Nas cenas medidas (uma sala e a estrada), ela gasta cerca de um terço do que gastava.
+- **Launcher redesenhado:** a página inicial tem só o que você precisa para jogar, e as opções ficaram mais
+  claras.
+- **Som:** corrigidos o som ambiente mudo depois de carregar um save e o som acelerado ao salvar.
+- **ISO traduzida por fãs:** corrigido o bloco branco no menu.
+
+A versão para Mac ainda é a 1.0 e não tem essas mudanças, nem as sombras suaves, os cheats, o launcher em inglês
+e a resolução de 5× e 6×.
+
+## ✨ O que o jogo oferece
+
+- **Imagem em alta resolução:** de 1× a 6× a resolução original (6× para telas 4K), em qualquer
+  tamanho de janela ou em tela cheia.
 - **Widescreen 16:9** de verdade, sem esticar a imagem.
 - **60 quadros por segundo** (ou 30, como no original).
 - **Em português do Brasil:** todos os textos traduzidos, com acentos. Também dá para jogar em inglês
@@ -35,20 +49,28 @@ Todas as versões ficam em [Releases](https://github.com/SirBraga/silent-hill-or
 - **Launcher fácil:** escolha a ISO uma vez e jogue. Configurações de vídeo, idioma e controles ficam
   todas num só lugar.
 - **Menu dentro do jogo** (tecla ESC) para mudar opções sem sair.
+- **Cheats** no menu ESC, todos desligados por padrão: invencível, morte com um golpe, fôlego e munição infinitos,
+  armas que não quebram, velocidade dupla, encher a vida e revelar os mapas.
 - **Mods e pacotes de texturas.**
 
-Todas as melhorias vêm **desligadas**: sem mexer em nada, o jogo fica com o visual original, só que
-mais nítido.
+Nitidez, oclusão de ambiente e sombras suaves vêm **desligadas**. De fábrica, o jogo abre em 4×, 16:9, 60
+quadros, com FXAA e as sombras um pouco mais claras; tudo isso muda na página **Vídeo**.
+
+![Página Vídeo do launcher](docs/img/launcher-video.png)
 
 ## 🎮 Como jogar (Windows)
 
-1. Baixe o `.zip` da [versão para Windows](https://github.com/SirBraga/silent-hill-origins-recomp/releases/tag/v1.0-windows)
+1. Baixe o `.zip` da [versão para Windows](https://github.com/SirBraga/silent-hill-origins-recomp/releases/tag/v2.0-windows)
    e extraia a pasta onde quiser. Ela precisa de uns **3 GB livres**.
 2. Abra **Silent Hill Origins.exe**. O programa não é assinado: se aparecer *"O Windows protegeu o
    computador"*, clique em **Mais informações** e depois em **Executar assim mesmo**.
-3. Na página **Jogar**, escolha a sua ISO e aperte **JOGAR**. Na primeira vez o launcher copia os
-   arquivos do disco para dentro da pasta, o que leva uns minutos. Depois disso a ISO não é mais
-   necessária.
+3. Na página **Jogar**, clique em **Escolher ISO…** (ou arraste o arquivo para a janela). O launcher copia os
+   arquivos do disco para dentro da pasta, o que leva uns minutos e só acontece na primeira vez. Depois
+   disso a ISO não é mais necessária.
+4. Aperte **Jogar**.
+
+**Já tem uma versão anterior?** Extraia a nova em outra pasta e copie para ela a pasta `orig/mc0` da antiga:
+é onde ficam os seus saves.
 
 Precisa de uma placa de vídeo com **Vulkan** (NVIDIA, AMD ou Intel, com o driver atualizado) e de um
 processador com SSE4.2. Testado numa GeForce GTX 1660 Ti em 4×.
@@ -73,7 +95,7 @@ O seu save fica na própria pasta do jogo, em `orig/mc0` (nos dois sistemas).
 ## ❓ Problemas
 
 - **O jogo não abre ou fecha sozinho:** o launcher mostra o log da última vez que o jogo rodou, na
-  página Jogar. O arquivo fica em `ps2recomp/logs/runner.log`.
+  página Avançado (Jogar, no Mac). O arquivo fica em `ps2recomp/logs/runner.log`.
 - **"ISO não parece ser Silent Hill Origins":** o projeto só funciona com a versão americana
   (SLUS-21731).
 - **Windows, tela preta ou erro ao abrir:** atualize o driver da placa de vídeo (o jogo usa Vulkan).
