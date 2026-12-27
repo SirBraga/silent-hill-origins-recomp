@@ -40,7 +40,9 @@ class GSParallelBackend final : public GSRasterBackend {
  mutable std::mutex feedMutex;
  mutable std::condition_variable feedWork,feedDone;
  mutable std::vector<uint8_t> feedCurrent;
- mutable std::deque<std::pair<std::vector<uint8_t>,uint64_t>> feedQueue; // segment, sequence of its last record
+ struct FeedSegment{std::vector<uint8_t> bytes;uint64_t last,queuedNs;}; // last: sequence of its last record
+ mutable std::deque<FeedSegment> feedQueue;
+ static uint64_t feedNow(){return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
  mutable std::vector<std::vector<uint8_t>> feedSpare;
  mutable size_t feedQueuedBytes=0;
  mutable uint64_t feedSubmitted=0,feedCompleted=0,feedCurrentLast=0;
@@ -49,7 +51,9 @@ class GSParallelBackend final : public GSRasterBackend {
  void feedSealLocked()const{
   if(feedCurrent.empty())return;
   feedQueuedBytes+=feedCurrent.size();
-  feedQueue.emplace_back(std::move(feedCurrent),feedCurrentLast);
+  const uint64_t queuedNs=feedNow();
+  feedQueue.push_back({std::move(feedCurrent),feedCurrentLast,queuedNs});
+  uint64_t none=0;g_ps2xGsFeedOldestNs.compare_exchange_strong(none,queuedNs,std::memory_order_relaxed);
   if(!feedSpare.empty()){feedCurrent=std::move(feedSpare.back());feedSpare.pop_back();}else feedCurrent={};
   feedCurrent.clear();
   feedWork.notify_one();
@@ -98,11 +102,12 @@ class GSParallelBackend final : public GSRasterBackend {
    if(feedQueue.empty())return; // stop requested and nothing left
    auto item=std::move(feedQueue.front());feedQueue.pop_front();
    lock.unlock();
-   feedReplay(item.first);
+   feedReplay(item.bytes);
    lock.lock();
-   feedQueuedBytes-=item.first.size();
-   feedCompleted=item.second;
-   if(feedSpare.size()<8u)feedSpare.push_back(std::move(item.first));
+   feedQueuedBytes-=item.bytes.size();
+   feedCompleted=item.last;
+   g_ps2xGsFeedOldestNs.store(feedQueue.empty()?0u:feedQueue.front().queuedNs,std::memory_order_relaxed);
+   if(feedSpare.size()<8u)feedSpare.push_back(std::move(item.bytes));
    feedDone.notify_all();
   }
  }
@@ -138,6 +143,7 @@ public:
    {std::lock_guard<std::mutex> lock(feedMutex);feedSealLocked();feedStop=true;}
    feedWork.notify_all();feedThread.join();
   }
+  g_ps2xGpuOldestWork.store(nullptr,std::memory_order_release);
   if(gpu)api->destroy(gpu);if(library)ps2x::dlClose(library);
  }
  void Initialize(uint8_t* ram,uint32_t bytes)override{
@@ -162,6 +168,7 @@ public:
    api=nullptr;
   }
   if(!gpu)throw std::runtime_error("paraLLEl-GS initialization failed");
+  g_ps2xGpuOldestWork.store(reinterpret_cast<uint64_t(*)()>(ps2x::dlSym(library,"black_native_gs_oldest_work")),std::memory_order_release);
   const char* thread=std::getenv("PS2X_GS_PARALLEL_THREAD");
   threaded=!(thread&&thread[0]=='0');
   if(threaded&&!feedThread.joinable())feedThread=std::thread([this]{ThreadNaming::SetCurrentThreadName("GS");ps2x_thread_cpu::registerCurrent("GS");feedLoop();});

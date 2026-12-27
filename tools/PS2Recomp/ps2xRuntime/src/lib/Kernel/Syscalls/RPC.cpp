@@ -9,6 +9,8 @@
 // ps2_runtime.cpp: runs `deliver` on the EE thread once the EE's clock has moved `eeCycles` on.
 void ps2xRunAfterEeCycles(uint64_t eeCycles, std::function<void()> deliver);
 bool ps2xEeCallsWaiting() noexcept;
+void ps2xEeConsoleSpeedFor(uint64_t microseconds);
+void ps2xConsoleBlanksFor(uint64_t microseconds);
 extern uint64_t g_ps2xIopRpcAheadCycles, g_ps2xIopRpcRanCycles; // iop_emulator.cpp
 
 namespace ps2_syscalls
@@ -593,6 +595,12 @@ namespace ps2_syscalls
             }();
             constexpr uint32_t kCardSid = 0x8000131Cu;
             constexpr uint64_t kLongRpcIopCycles = 36864u * 4u; // 4 ms
+            // The save menu asks for the card's state all the time: at PS2X_EE_SPEED 2 or 4 the sound ran 1.6 times too fast.
+            if (sid == kCardSid)
+            {
+                ps2xEeConsoleSpeedFor(100000u);
+                ps2xConsoleBlanksFor(100000u);
+            }
             if (delayCard && sid == kCardSid && (mode & kSifRpcModeNowait) != 0u && endFunction != 0u && iopResult.handled &&
                 (g_ps2xIopRpcRanCycles > kLongRpcIopCycles || ps2xEeCallsWaiting()))
             {

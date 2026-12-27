@@ -28,6 +28,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <algorithm>
 #include <bitset>
 #include <cstdio>
@@ -58,6 +59,12 @@ static std::atomic<uint64_t> g_busyNs{0}, g_textureNs{0}, g_gpuWaitNs{0}, g_deco
 // flushes that wait for the GPU (each with how many there were).
 static std::atomic<uint64_t> g_presentNsDummy{0};
 static std::atomic<uint64_t> g_readbackNs{0}, g_readbacks{0}, g_refreshNs{0}, g_refreshes{0}, g_presentNs{0}, g_flushWaitNs{0}, g_flushWaits{0};
+static inline uint64_t nowNs();
+
+// When each command buffer the GPU has not finished was handed to it, oldest first (black_native_gs_oldest_work).
+static std::mutex g_unfinishedMutex;
+static std::deque<uint64_t> g_unfinished;
+
 static inline uint64_t nowNs() { return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
 struct BusyTimer
 {
@@ -158,6 +165,7 @@ namespace
             using V = gpu::VertexLayout;
             pipeline = make("vertexMain", "fragmentMain", F::RGBA8, F::Depth32F, V::GsVertex);
             opaquePipeline = make("vertexMain", "fragmentOpaque", F::RGBA8, F::Depth32F, V::GsVertex);
+            prepareStandIns();
             if (!pipeline)
                 return false;
             depthCopyPipeline = make("vertexMain", "depthCopyFragment", F::Invalid, F::Depth32F, V::GsVertex);
@@ -186,12 +194,25 @@ namespace
                 desc.fragment = "softMaskFragment"; // alpha only, like the upsample
                 softMaskPipeline = device->pipeline(desc);
             }
+            copyPipeline = make("quadVertex", "copyFragment", F::RGBA8, F::Invalid, V::None);
+            copyAlphaPipeline = make("quadVertex", "copyAlphaFragment", F::R8, F::Invalid, V::None);
+            aoDepthPipeline = make("quadVertex", "aoDepthFragment", F::Invalid, F::Depth32F, V::None);
             aoReduceDepthPipeline = make("quadVertex", "aoReduceDepthFragment", F::RGBA8, F::Invalid, V::None);
             aoReducePipeline = make("quadVertex", "aoReduceFragment", F::RGBA8, F::Invalid, V::None);
             aoMedianPipeline = make("quadVertex", "aoMedianFragment", F::RGBA8, F::Invalid, V::None);
             aoSmoothPipeline = make("quadVertex", "aoSmoothFragment", F::RGBA8, F::Invalid, V::None);
-            smaaEdgePipeline = make("quadVertex", "smaaEdgeFragment", F::RGBA8, F::Invalid, V::None);
-            smaaWeightPipeline = make("quadVertex", "smaaWeightFragment", F::RGBA8, F::Invalid, V::None);
+            bloomPipeline = make("quadVertex", "bloomFragment", F::RGBA8, F::Invalid, V::None);
+            {
+                gpu::PipelineDesc desc;
+                desc.vertex = "quadVertex";
+                desc.fragment = "bloomFragment";
+                desc.color = F::BGRA8;
+                desc.blend.enabled = true;
+                desc.blend.src = desc.blend.dst = gpu::BlendFactor::One;
+                bloomAddPipeline = device->pipeline(desc);
+            }
+            smaaEdgePipeline = make("quadVertex", "smaaEdgeFragment", F::RG8, F::Depth32F, V::None);
+            smaaWeightPipeline = make("quadVertex", "smaaWeightFragment", F::RGBA8, F::Depth32F, V::None);
             smaaBlendPipeline = make("quadVertex", "smaaBlendFragment", F::RGBA8, F::Invalid, V::None);
             {
                 // SMAA's area table (160x560, two channels) with its search table (64x16) in the rows below.
@@ -473,6 +494,10 @@ namespace
                                      w, h, second.s - first.s, second.t - first.t, texelsAcross, int(batch.fst), int(repeat), int(blended),
                                      int(batch.textured), grainScale, tpsm);
                 }
+                // Film grain as such, at any resolution: its strength is an option (u.fix in the draw).
+                if (batch.textured && tpsm == 0x14u && repeat && blended && tw == 128u && th == 128u && ((batch.ctx.alpha >> 4) & 3u) == 2u &&
+                    std::fabs(texelsAcross - std::fabs(w)) < 1.0f && std::fabs(w) >= 8.0f && std::fabs(h) >= 64.0f)
+                    batch.grain = true;
                 if (fineGrain && grainScale > 1u && batch.textured && indexed && repeat && blended && tw <= 128u && th <= 128u &&
                     std::fabs(texelsAcross - std::fabs(w)) < 1.0f && std::fabs(w) >= 8.0f &&
                     std::fabs(std::fabs(second.t - first.t) * float(th) - std::fabs(h)) < 2.0f)
@@ -663,6 +688,7 @@ namespace
                 for (uint32_t column = dx / 64u; column * 64u < dx + w; ++column)
                     if (row * dbw + column < kPages)
                         destination.stale.reset(row * dbw + column);
+            keepSceneOfCopy(source, destination, sx == 0u && sy == 0u && dx == 0u && dy == 0u && w == sbw * 64u && h + 32u >= source.usedRows);
             return true;
         }
 
@@ -817,7 +843,7 @@ namespace
                 commitTimed("flush (present, readbacks)");
             if (commandBuffer)
             {
-                commandBuffer->commit();
+                commitCurrent();
                 if (wait)
                     commandBuffer->waitUntilCompleted();
                 lastCommitted = commandBuffer;
@@ -841,9 +867,17 @@ namespace
         // PS2X_GS_NATIVE_SOFT_SHADOWS=0..1: soften the edges of the game's shadow masks (0 off).
         std::atomic<float> optionSoftShadows{[] { const char *v = std::getenv("PS2X_GS_NATIVE_SOFT_SHADOWS"); const float s = v ? float(std::atof(v)) : 0.0f; return std::clamp(s, 0.0f, 1.0f); }()};
         std::atomic<float> optionBrightness{[] { const char *v = std::getenv("PS2X_GS_NATIVE_BRIGHTNESS"); const float b = v ? float(std::atof(v)) : 1.0f; return (b > 0.1f && b < 4.0f) ? b : 1.0f; }()};
+        // PS2X_GS_NATIVE_BLOOM=0..1: glow around the brightest parts of the 3D picture (0 off).
+        std::atomic<float> optionBloom{[] { const char *v = std::getenv("PS2X_GS_NATIVE_BLOOM"); const float s = v ? float(std::atof(v)) : 0.0f; return std::clamp(s, 0.0f, 1.0f); }()};
+        // PS2X_GS_NATIVE_GRAIN=0..1: how much of the game's film grain is drawn (1: all of it, as the game asks).
+        std::atomic<float> optionGrain{[] { const char *v = std::getenv("PS2X_GS_NATIVE_GRAIN"); const float s = v ? float(std::atof(v)) : 1.0f; return std::clamp(s, 0.0f, 1.0f); }()};
         void setOption(const char *key, float value)
         {
-            if (std::strcmp(key, "sharpen") == 0)
+            if (std::strcmp(key, "bloom") == 0)
+                optionBloom.store(std::clamp(value, 0.0f, 1.0f));
+            else if (std::strcmp(key, "grain") == 0)
+                optionGrain.store(std::clamp(value, 0.0f, 1.0f));
+            else if (std::strcmp(key, "sharpen") == 0)
                 optionSharpen.store(std::clamp(value, 0.0f, 1.0f));
             else if (std::strcmp(key, "ao") == 0)
                 optionAo.store(std::clamp(value, 0.0f, 1.0f));
@@ -875,7 +909,7 @@ namespace
     public:
         // The displayed part of a target with the picture options and effects, into a pass of outW x outH pixels.
         void encodePresent(gpu::RenderEncoder &quad, Target &shown, uint32_t fbw, uint32_t dbx, uint32_t dby, uint32_t width, uint32_t height, uint32_t outW, uint32_t outH,
-                           const gpu::TextureRef &picture)
+                           const gpu::TextureRef &picture, bool bloom)
         {
             const bool smaa = picture != shown.color; // already antialiased (runSmaa)
             const float fxaa = smaa ? 0.0f : optionFxaa.load(std::memory_order_relaxed);
@@ -912,6 +946,16 @@ namespace
             quad.setFragmentSampler(sampler(true, 1, 1), 0);
             quad.setFragmentBytes(uniforms, sizeof(uniforms));
             quad.draw(gpu::Primitive::Triangle, 0, 3);
+            if (useScene && bloom)
+            {
+                const float rows = float(kTargetHeight) / float(bloomRows);
+                const float glow[8] = {uniforms[2], uniforms[3] * rows, optionBloom.load(std::memory_order_relaxed) * brightness, 3.0f, uniforms[0], uniforms[1] * rows, 0.0f, 0.0f};
+                quad.setPipeline(bloomAddPipeline);
+                quad.setFragmentTexture(bloomGlow, 0);
+                quad.setFragmentTexture(bloomGlow, 1);
+                quad.setFragmentBytes(glow, sizeof(glow));
+                quad.draw(gpu::Primitive::Triangle, 0, 3);
+            }
         }
 
         int present(uint32_t fbp, uint32_t fbw, uint32_t psm, uint32_t dbx, uint32_t dby, uint32_t width, uint32_t height, GSParallelScanout &request)
@@ -936,6 +980,7 @@ namespace
             const bool toWindow = windowRes && pixelsW >= 16u && pixelsH >= 16u;
             ensureSceneAo(shown);
             const gpu::TextureRef picture = runSmaa(shown);
+            const bool bloom = runBloom(shown);
             gpu::DrawableRef drawable = swapchain->nextDrawable(toWindow ? pixelsW : width * scale, toWindow ? pixelsH : height * scale);
             if (!drawable)
                 return 0;
@@ -945,7 +990,7 @@ namespace
             pass.color = drawable->texture;
             pass.colorLoad = gpu::Load::DontCare;
             auto quad = commandBuffer->renderPass(pass);
-            encodePresent(*quad, shown, fbw, dbx, dby, width, height, drawable->texture->width, drawable->texture->height, picture);
+            encodePresent(*quad, shown, fbw, dbx, dby, width, height, drawable->texture->width, drawable->texture->height, picture, bloom);
             shown.scenePresented = true;
             quad->end();
             drawable->onPresented([](double presentedTime) {
@@ -1110,13 +1155,14 @@ namespace
                     else
                     {
                         const gpu::TextureRef picture = runSmaa(target);
+                        const bool bloom = runBloom(target);
                         endPass();
                         ensureCommandBuffer();
                         gpu::PassDesc pass;
                         pass.color = out;
                         pass.colorLoad = gpu::Load::DontCare;
                         auto quad = commandBuffer->renderPass(pass);
-                        encodePresent(*quad, target, fbw, dbx, dby, width, height, w, h, picture);
+                        encodePresent(*quad, target, fbw, dbx, dby, width, height, w, h, picture, bloom);
                         quad->end();
                         flush(true);
                         device->getBytes(out, 0, 0, w, h, request.rgba, w * 4u);
@@ -1209,7 +1255,9 @@ namespace
             // which is where its 2D work starts: overlays, film grain, the HUD. Picture effects are computed on it and
             // only the change they make is added to what is shown, so what was drawn after the 3D is left alone. Taken
             // only while an effect that needs it is on (see noteSceneBatch).
-            gpu::TextureRef scene, sceneDepth; // and the Z buffer at that moment, for ambient occlusion
+            // sceneDepth: the Z buffer of that picture, the game's own: its ambient occlusion is worked out when the frame is
+            // shown or before the first draw that changes that Z, whichever comes first (settleSceneDepth).
+            gpu::TextureRef scene, sceneDepth;
             gpu::TextureRef ao;                // that occlusion at the game's resolution
             bool inScene = false, sceneValid = false, scenePresented = false, sceneHasAo = false, sceneDepthValid = false;
             float sceneZLimit = 16777216.0f; // what the Z buffer's format can hold (65536 for 16-bit Z)
@@ -1226,6 +1274,11 @@ namespace
             // picture changed, the present pass leaves the pixel alone anyway (presentSceneDelta).
             uint32_t presentsSinceScene = 0;
             uint64_t changesSincePresent = 0; // draws, copies and uploads into the target since it was last shown
+            // A whole picture copied here from another target (a frame the game keeps to show again) brought its 3D
+            // picture along; it holds while nothing else changes this target (heldChanges). See keepSceneOfCopy.
+            bool sceneHeld = false;
+            uint64_t heldChanges = 0;
+            bool sceneShared = false; // `scene` also belongs to another target: never drawn over, replaced instead
             uint32_t pageCount() const
             {
                 const uint32_t pageHeight = psm == 2u || psm == 0xAu ? 64u : 32u;
@@ -1259,6 +1312,7 @@ namespace
             bool gouraud = false, fst = false, textured = false, skip = false, depthCopy = false, shuffle = false, selfFetch = false;
             bool plain = false;     // triangles need nothing but their vertices written: see triangle()
             float shift = 0.0f;     // see triangle()
+            bool grain = false;     // the game's film grain (optionGrain)
             bool fineGrain = false; // film grain kept at screen-pixel size (sprite()): not drawn at the game's pixel size
             uint32_t shuffleSource = 0, shuffleDestination = 0;
             SkipReason skipReason = SkipNone;
@@ -1360,12 +1414,18 @@ namespace
             if (specializedAvailable)
                 for (uint32_t value : values)
                     key = key * 11u + std::min(value, 10u);
+            const auto meanwhile = [&]() -> gpu::PipelineRef { return specializedAvailable ? standInPipeline("fragmentHwBlend", blend) : nullptr; };
             {
-                std::lock_guard<std::mutex> lock(specialized->mutex);
+                std::unique_lock<std::mutex> lock(specialized->mutex);
                 Specialized &entry = specialized->entries[key];
                 pending = !entry.state && !entry.failed;
-                if (entry.state || entry.requested)
+                if (entry.state || entry.failed)
                     return entry.state;
+                if (entry.requested)
+                {
+                    lock.unlock();
+                    return meanwhile();
+                }
                 entry.requested = true;
             }
             gpu::PipelineDesc desc;
@@ -1383,7 +1443,66 @@ namespace
               entry.state = state;
               entry.failed = !state;
             });
-            return nullptr; // the destination-reading shader meanwhile
+            return meanwhile(); // null: the destination-reading shader
+        }
+
+        // What draws while the specialized pipeline of a state is compiled: the same shader before specialization, with the
+        // same blending and write mask, so the pixels are the same and the target is not read. (The shader that reads it
+        // was used for all of these: without rasterization order, Vulkan then has to test the triangles of each draw
+        // against each other on the CPU, 15 ms in the first frame of a room.) Null until it is compiled in turn.
+        gpu::PipelineRef standInPipeline(const char *fragment, const gpu::BlendDesc &blend)
+        {
+            const uint64_t key = 0xA17E000000000000ull | (fragment[8] == 'O' ? 1u : 0u) | (uint64_t(blend.enabled) << 1) | (uint64_t(blend.op) << 2) | (uint64_t(blend.src) << 4) |
+                                 (uint64_t(blend.dst) << 7) | (uint64_t(blend.writeMask) << 10);
+            {
+                std::lock_guard<std::mutex> lock(specialized->mutex);
+                Specialized &entry = specialized->entries[key];
+                if (entry.state || entry.requested)
+                    return entry.state;
+                entry.requested = true;
+            }
+            gpu::PipelineDesc desc;
+            desc.vertex = "vertexMain";
+            desc.fragment = fragment;
+            desc.color = gpu::Format::RGBA8;
+            desc.depth = gpu::Format::Depth32F;
+            desc.layout = gpu::VertexLayout::GsVertex;
+            desc.blend = blend;
+            device->pipelineAsync(desc, [set = specialized, key](gpu::PipelineRef state) {
+              std::lock_guard<std::mutex> ready(set->mutex);
+              set->entries[key].state = state;
+            });
+            return nullptr;
+        }
+        gpu::PipelineRef opaqueStandIn(uint8_t channels)
+        {
+            gpu::BlendDesc blend;
+            blend.writeMask = channels;
+            return standInPipeline("fragmentOpaque", blend);
+        }
+        // The ones Silent Hill Origins draws its rooms with, asked for before the first of them.
+        void prepareStandIns()
+        {
+            if (!specializedAvailable)
+                return;
+            using B = gpu::BlendFactor;
+            using O = gpu::BlendOp;
+            opaqueStandIn(0x7);
+            if (!fixedBlend)
+                return;
+            const struct { B src, dst; O op; uint8_t channels; } used[] = {
+                {B::One, B::OneMinusSrc1Alpha, O::Add, 0x7}, {B::One, B::OneMinusSrc1Alpha, O::Add, 0xF}, {B::One, B::One, O::Add, 0x7}, {B::One, B::One, O::Add, 0xF},
+                {B::One, B::One, O::Add, 0x8}, {B::One, B::One, O::ReverseSubtract, 0x7}, {B::DstAlpha, B::One, O::Add, 0x7}};
+            for (const auto &u : used)
+            {
+                gpu::BlendDesc blend;
+                blend.enabled = true;
+                blend.src = u.src;
+                blend.dst = u.dst;
+                blend.op = u.op;
+                blend.writeMask = u.channels;
+                standInPipeline("fragmentHwBlend", blend);
+            }
         }
 
         // The channels a frame write mask leaves writable when it covers whole bytes (every 24-bit target: its alpha
@@ -1440,13 +1559,19 @@ namespace
             });
             return nullptr;
         }
-        gpu::PipelineRef aoPipeline, aoUpsamplePipeline, aoReduceDepthPipeline, aoReducePipeline, aoMedianPipeline, aoSmoothPipeline, softMaskPipeline;
+        gpu::PipelineRef copyPipeline, copyAlphaPipeline, aoDepthPipeline, aoPipeline, aoUpsamplePipeline, aoReduceDepthPipeline, aoReducePipeline, aoMedianPipeline, aoSmoothPipeline, softMaskPipeline;
         gpu::TextureRef aoFollowed[2]; // the reference Z followed over time (aoSmoothFragment), alternately written
         uint32_t aoFollowedNext = 0;
+        uint64_t aoFollowedFrame = ~0ull; // the frame (frameIndex) of the last step
+        gpu::TextureRef aoDepth; // the Z buffer at the occlusion's resolution (aoDepthFragment)
+        gpu::Texture *awaitedDepth = nullptr; // a Z buffer some target's occlusion is still to be worked out from
         gpu::TextureRef softMaskCopy;
+        gpu::PipelineRef bloomPipeline, bloomAddPipeline;
+        gpu::TextureRef bloomDown[5], bloomUp[4], bloomGlow; // half the game's resolution, and half of that each
         gpu::TextureRef aoReduced[4]; // the nearest-Z reduction (ensureSceneAo), down to one pixel
         gpu::PipelineRef smaaEdgePipeline, smaaWeightPipeline, smaaBlendPipeline;
         gpu::TextureRef smaaTables, smaaEdges, smaaWeights, smaaOut;
+        gpu::TextureRef smaaMask; // depth: 0 where there is an edge, 1 elsewhere
         gpu::PipelineRef pipeline, depthCopyPipeline, depthCopyClearPipeline, shufflePipeline, presentPipeline, resolvePipeline, depthAsColorPipeline, alphaNibblePipeline,
             shuffleInPassPipeline;
         gpu::TextureRef dummyDepthTexture;
@@ -1917,6 +2042,20 @@ namespace
                 });
         }
 
+        // Hands the command buffer to the GPU and notes when, until it is finished.
+        void commitCurrent()
+        {
+            {
+                std::lock_guard<std::mutex> lock(g_unfinishedMutex);
+                g_unfinished.push_back(nowNs());
+            }
+            commandBuffer->onCompleted([](double, double) {
+                std::lock_guard<std::mutex> lock(g_unfinishedMutex);
+                g_unfinished.pop_front();
+            });
+            commandBuffer->commit();
+        }
+
         void endPass(const char *caller = __builtin_FUNCTION(), int line = __builtin_LINE())
         {
             if (encoder)
@@ -2031,7 +2170,6 @@ namespace
                 return;
             BusyTimer timed(g_refreshNs); // from here on: reading the clock twice for every draw cost more than the test
             g_refreshes.fetch_add(1, std::memory_order_relaxed);
-            ++target.changesSincePresent;
             const bool narrow = psm == 2u || psm == 0xAu; // 16-bit pages hold 64x64 pixels
             const uint32_t pageHeight = narrow ? 64u : 32u, pages = target.pageCount();
             // The pages go through a buffer and a blit in the command stream, in order with the draws around them: writing
@@ -2040,6 +2178,8 @@ namespace
             for (uint32_t page = 0; page < pages; ++page)
                 if (target.stale.test(page) && (page / target.fbw + 1u) * pageHeight <= kTargetHeight)
                     ++count;
+            if (count != 0u) // pages below the rows in use stay stale without the picture changing
+                ++target.changesSincePresent;
             const uint32_t scale = scaleOf(target.fbw);
             const uint32_t stride = 64u * scale, rows = pageHeight * scale;
             const size_t pageBytes = size_t(stride) * rows * 4u;
@@ -2792,6 +2932,7 @@ namespace
             DepthTarget &destination = depth(fbp, fbw);
             if (source.texture == destination.texture)
                 return;
+            settleSceneDepth(destination.texture);
             // ZBUF is written too (always passing, not masked): whatever colour target lives there receives the sprite's Z.
             const uint32_t zbp = uint32_t(ctx.zbuf) & 0x1FFu;
             Target *cleared = ((ctx.zbuf >> 32) & 1u) == 0u && zbp != fbp ? &target(zbp, fbw, 0u) : nullptr;
@@ -2936,8 +3077,69 @@ namespace
 
         bool sceneEffectsOn() const
         {
-            return (optionSharpen.load(std::memory_order_relaxed) > 0.0f || optionAo.load(std::memory_order_relaxed) > 0.0f || optionSmaa.load(std::memory_order_relaxed) > 0.0f) &&
+            return (optionSharpen.load(std::memory_order_relaxed) > 0.0f || optionAo.load(std::memory_order_relaxed) > 0.0f || optionSmaa.load(std::memory_order_relaxed) > 0.0f || optionBloom.load(std::memory_order_relaxed) > 0.0f) &&
                    !GS_ENV_FLAG("PS2X_GS_NATIVE_NO_SCENE");
+        }
+
+        // The 3D picture of `from`, with its occlusion, becomes that of `to` as well.
+        void shareScene(Target &from, Target &to)
+        {
+            to.scene = from.scene;
+            to.sceneValid = true;
+            to.sceneHasAo = from.sceneHasAo;
+            to.sceneDepthValid = false; // the occlusion is already in the shared picture
+            to.presentsSinceScene = 0;
+            from.sceneShared = to.sceneShared = true;
+        }
+        // A whole frame copied to another place in memory: Silent Hill Origins leaves a room by copying its last frame
+        // over the Z buffer and drawing that picture, darker each time, for about fifty frames without any 3D. The
+        // effects went off after five of them, with the room still on screen.
+        void keepSceneOfCopy(Target &from, Target &to, bool whole)
+        {
+            to.sceneHeld = false;
+            if (!whole || &from == &to || !sceneEffectsOn() || !from.sceneValid || !from.scene || from.presentsSinceScene > 2u ||
+                from.color->width != to.color->width || from.color->height != to.color->height)
+                return;
+            ensureSceneAo(from);
+            shareScene(from, to);
+            to.sceneHeld = true;
+            to.heldChanges = to.changesSincePresent;
+        }
+        // The batch draws a kept picture (keepSceneOfCopy) over a whole target, pixel for pixel: the target shows that
+        // picture's 3D again.
+        void noteHeldPicture(Target &from, Target &to)
+        {
+            if (!from.sceneHeld || &from == &to || from.heldChanges != from.changesSincePresent || !from.sceneValid || !from.scene || !sceneEffectsOn() ||
+                (batch.mode & 7u) != 6u || batch.vertexCount == 0u || !chunk || from.fbw != to.fbw)
+                return;
+            const float tw = float(1u << (uint32_t(batch.ctx.tex0 >> 26) & 15u)), th = float(1u << (uint32_t(batch.ctx.tex0 >> 30) & 15u));
+            const GpuVertex *vertices = static_cast<const GpuVertex *>(chunk->contents) + batch.firstVertex;
+            float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+            for (uint32_t i = 0; i < batch.vertexCount; ++i)
+            {
+                const GpuVertex &v = vertices[i];
+                if (v.q != 1.0f || std::fabs(v.s * tw - v.x) > 1.5f || std::fabs(v.t * th - v.y) > 1.5f)
+                    return;
+                x0 = std::min(x0, v.x), y0 = std::min(y0, v.y), x1 = std::max(x1, v.x), y1 = std::max(y1, v.y);
+            }
+            if (x0 > 1.0f || y0 > 1.0f || x1 + 1.0f < float(to.fbw * 64u) || y1 + 32.0f < float(to.usedRows))
+                return;
+            shareScene(from, to);
+        }
+
+        // The first rows of a target copied by drawing them, which takes less than the driver's copy (GTX 1660 Ti, 4x). Between
+        // passes, with a command buffer at hand.
+        void drawCopy(const gpu::PipelineRef &pipeline, const gpu::TextureRef &from, const gpu::TextureRef &to, uint32_t rows)
+        {
+            gpu::PassDesc pass;
+            pass.color = to;
+            pass.colorLoad = gpu::Load::DontCare;
+            pass.rows = rows;
+            auto quad = commandBuffer->renderPass(pass);
+            quad->setPipeline(pipeline);
+            quad->setFragmentTexture(from, 0);
+            quad->draw(gpu::Primitive::Triangle, 0, 3);
+            quad->end();
         }
 
         // Follows the 3D part of each frame on the target a batch draws to (see Target::scene).
@@ -2974,19 +3176,19 @@ namespace
             const TimedSection section(*this, "scene copy");
             endPass();
             ensureCommandBuffer();
-            if (!t.scene || t.scene->width != t.color->width || t.scene->height != t.color->height)
+            if (!t.scene || t.sceneShared || t.scene->width != t.color->width || t.scene->height != t.color->height)
             {
+                t.sceneShared = false;
                 gpu::TextureDesc d;
                 d.format = t.color->format;
                 d.width = t.color->width;
                 d.height = t.color->height;
+                d.usage = gpu::RenderTarget | gpu::ShaderRead; // the occlusion is drawn into its alpha
                 d.storage = gpu::Storage::Private;
                 t.scene = device->newTexture(d);
             }
             const uint32_t rows = std::min(t.color->height, std::max(t.usedRows, 1u) * scaleOf(t.fbw));
-            auto blit = commandBuffer->blit();
-            blit->copyTexture(t.color, 0, 0, t.color->width, rows, t.scene, 0, 0);
-            blit->end();
+            drawCopy(copyPipeline, t.color, t.scene, rows);
             if (GS_ENV_FLAG("PS2X_GS_NATIVE_SCENE_LOG"))
                 std::fprintf(stderr, "[scene-copy] fbp %u transition %u (expected %u) scanout %llu\n", fbp, t.sceneTransitions, t.sceneTransitionsBefore, (unsigned long long)scanouts);
             t.sceneValid = true;
@@ -2994,27 +3196,31 @@ namespace
             t.sceneHasAo = false;
             t.sceneDepthValid = false;
             ++sceneCopies;
-            // The Z buffer as the 3D left it, for the ambient occlusion worked out once the frame is shown (ensureSceneAo):
-            // by then the game may be drawing the next frame into it (both of its colour buffers share one Z buffer).
+            // The Z buffer as the 3D left it is that of the ambient occlusion (see Target::sceneDepth).
             const auto zfound = depths.find(targetKey(zbp, fbw));
             if (optionAo.load(std::memory_order_relaxed) > 0.0f && aoPipeline && zfound != depths.end() && zfound->second.texture &&
                 zfound->second.texture->width == t.scene->width && zfound->second.texture->height == t.scene->height)
             {
-                if (!t.sceneDepth || t.sceneDepth->width != t.scene->width || t.sceneDepth->height != t.scene->height)
-                {
-                    gpu::TextureDesc d;
-                    d.format = gpu::Format::Depth32F;
-                    d.width = t.scene->width;
-                    d.height = t.scene->height;
-                    d.usage = gpu::ShaderRead | gpu::RenderTarget;
-                    d.storage = gpu::Storage::Private;
-                    t.sceneDepth = device->newTexture(d);
-                }
-                auto zblit = commandBuffer->blit();
-                zblit->copyTexture(zfound->second.texture, 0, 0, t.scene->width, t.scene->height, t.sceneDepth, 0, 0);
-                zblit->end();
+                t.sceneDepth = zfound->second.texture;
                 t.sceneDepthValid = true;
                 t.sceneZLimit = (zpsm & 2u) != 0u ? 65536.0f : 16777216.0f; // PSMZ16 and PSMZ16S keep 16 bits
+                awaitedDepth = t.sceneDepth.get();
+            }
+        }
+        // A draw is about to change this Z buffer: the occlusion that needs it as it is comes first. (It was copied whole,
+        // at the enlarged size, at every transition: more than the occlusion itself costs.)
+        void settleSceneDepth(const gpu::TextureRef &depth)
+        {
+            if (!awaitedDepth || awaitedDepth != depth.get())
+                return;
+            awaitedDepth = nullptr;
+            for (auto &entry : targets)
+            {
+                Target &t = entry.second;
+                if (!t.sceneDepthValid || t.sceneDepth != depth)
+                    continue;
+                ensureSceneAo(t);
+                t.sceneDepthValid = false;
             }
         }
         uint64_t sceneCopies = 0, scenePresents = 0, sceneMisses = 0;
@@ -3027,33 +3233,44 @@ namespace
                 return t.color;
             const TimedSection section(*this, "smaa");
             const uint32_t w = t.color->width, h = t.color->height;
-            const auto ensure = [&](gpu::TextureRef &texture) {
+            const auto ensure = [&](gpu::TextureRef &texture, gpu::Format format = gpu::Format::RGBA8) {
                 if (texture && texture->width == w && texture->height == h)
                     return;
                 gpu::TextureDesc d;
+                d.format = format;
                 d.width = w;
                 d.height = h;
                 d.usage = gpu::RenderTarget | gpu::ShaderRead;
                 d.storage = gpu::Storage::Private;
                 texture = device->newTexture(d);
             };
-            ensure(smaaEdges);
+            ensure(smaaEdges, gpu::Format::RG8);
             ensure(smaaWeights);
             ensure(smaaOut);
+            ensure(smaaMask, gpu::Format::Depth32F);
             endPass();
             ensureCommandBuffer();
             const bool useScene = t.sceneValid && t.scene && sceneEffectsOn();
             const float uniforms[8] = {1.0f / float(w), 1.0f / float(h), float(w), float(h), useScene ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
             // Only the rows the game uses (448 of the target's 512 in Silent Hill Origins), with room below for the
             // vertical edge searches (up to 2 x 16 pixels) to find no edge rather than leftovers.
-            const uint32_t rows = std::min(h, std::max(t.usedRows, 1u) * scaleOf(t.fbw) + 64u);
-            const auto run = [&](const gpu::PipelineRef &pipeline, const gpu::TextureRef &out, const gpu::TextureRef &a, const gpu::TextureRef &b) {
+            const uint32_t used = std::max(t.usedRows, 1u) * scaleOf(t.fbw), rows = std::min(h, used + 64u);
+            // The edges are few and dear, the search along each reading dozens of texels: the first pass marks them in a depth
+            // buffer, and the second one's depth test leaves the rest of the picture out before its shader runs.
+            enum class Mask { None, Write, Test };
+            const auto run = [&](const gpu::PipelineRef &pipeline, const gpu::TextureRef &out, const gpu::TextureRef &a, const gpu::TextureRef &b, Mask mask, uint32_t rows) {
                 gpu::PassDesc pass;
                 pass.color = out;
-                pass.colorLoad = gpu::Load::DontCare;
+                pass.colorLoad = mask == Mask::None ? gpu::Load::DontCare : gpu::Load::Clear;
+                pass.rows = rows;
+                if (mask != Mask::None)
+                    pass.depth = smaaMask;
+                pass.depthLoad = mask == Mask::Write ? gpu::Load::Clear : gpu::Load::Load;
+                pass.clearDepth = 1.0f;
                 auto quad = commandBuffer->renderPass(pass);
                 quad->setScissor(0, 0, w, rows);
                 quad->setPipeline(pipeline);
+                quad->setDepthState(depthState(mask == Mask::Test, false, mask == Mask::Write)); // the quad is at depth 0
                 quad->setFragmentTexture(a, 0);
                 quad->setFragmentTexture(b, 1);
                 quad->setFragmentSampler(sampler(true, 1, 1), 0);
@@ -3061,13 +3278,58 @@ namespace
                 quad->draw(gpu::Primitive::Triangle, 0, 3);
                 quad->end();
             };
-            run(smaaEdgePipeline, smaaEdges, t.color, useScene ? t.scene : t.color);
-            run(smaaWeightPipeline, smaaWeights, smaaEdges, smaaTables);
-            run(smaaBlendPipeline, smaaOut, t.color, smaaWeights);
+            run(smaaEdgePipeline, smaaEdges, t.color, useScene ? t.scene : t.color, Mask::Write, rows);
+            run(smaaWeightPipeline, smaaWeights, smaaEdges, smaaTables, Mask::Test, rows);
+            run(smaaBlendPipeline, smaaOut, t.color, smaaWeights, Mask::None, std::min(h, used + 4u)); // the last rows for the present pass's filter
             // PS2X_GS_NATIVE_SMAA_DEBUG=1 shows the edges, =2 the blending weights (diagnostic).
             static const int debug = [] { const char *v = std::getenv("PS2X_GS_NATIVE_SMAA_DEBUG"); return v ? std::atoi(v) : 0; }();
             return debug == 1 ? smaaEdges : debug == 2 ? smaaWeights : smaaOut;
         }
+
+        // Bloom: the glow of a target's shown picture into bloomGlow; false when there is none to add (off, or no 3D shown).
+        bool runBloom(Target &t)
+        {
+            if (optionBloom.load(std::memory_order_relaxed) <= 0.0f || !bloomPipeline || !bloomAddPipeline || !t.sceneValid || !t.scene || !t.color)
+                return false;
+            const TimedSection section(*this, "bloom");
+            bloomRows = std::max(std::min(t.usedRows, kTargetHeight) & ~31u, 64u); // the rows of the game's picture
+            endPass();
+            ensureCommandBuffer();
+            const auto run = [&](gpu::TextureRef &out, uint32_t w, uint32_t h, const gpu::TextureRef &a, const gpu::TextureRef &b, float reachV, float strength, float step) {
+                if (!out || out->width != w || out->height != h)
+                {
+                    gpu::TextureDesc d;
+                    d.width = w;
+                    d.height = h;
+                    d.usage = gpu::RenderTarget | gpu::ShaderRead;
+                    d.storage = gpu::Storage::Private;
+                    out = device->newTexture(d);
+                }
+                gpu::PassDesc pass;
+                pass.color = out;
+                pass.colorLoad = gpu::Load::DontCare;
+                auto quad = commandBuffer->renderPass(pass);
+                const float uniforms[8] = {1.0f / float(w), reachV / float(h), strength, step, 0.0f, 0.0f, 0.0f, 0.0f};
+                quad->setPipeline(bloomPipeline);
+                quad->setFragmentTexture(a, 0);
+                quad->setFragmentTexture(b, 1);
+                quad->setFragmentSampler(sampler(true, 1, 1), 0);
+                quad->setFragmentBytes(uniforms, sizeof(uniforms));
+                quad->draw(gpu::Primitive::Triangle, 0, 3);
+                quad->end();
+            };
+            const auto sizeAt = [&](uint32_t level) { return std::pair<uint32_t, uint32_t>(std::max(t.fbw * 32u >> level, 2u), std::max(bloomRows / 2u >> level, 2u)); };
+            run(bloomDown[0], sizeAt(0).first, sizeAt(0).second, t.color, t.scene, float(bloomRows) / float(kTargetHeight), 0.0f, 0.0f);
+            for (uint32_t level = 1; level < 5u; ++level)
+                run(bloomDown[level], sizeAt(level).first, sizeAt(level).second, bloomDown[level - 1u], bloomDown[level - 1u], 1.0f, 0.0f, 1.0f);
+            for (uint32_t level = 4; level-- > 0u;)
+                run(bloomUp[level], sizeAt(level).first, sizeAt(level).second, level == 3u ? bloomDown[4] : bloomUp[level + 1u], bloomDown[level], 1.0f, 0.65f, 2.0f);
+            // The last spreading, onto the picture, made here at the small size: a filtered read of this is the same sum as nine
+            // reads of the glow for each pixel of the window.
+            run(bloomGlow, sizeAt(0).first, sizeAt(0).second, bloomUp[0], bloomUp[0], 1.0f, 1.0f, 2.0f);
+            return true;
+        }
+        uint32_t bloomRows = 448;
 
         // Soft shadows: the shadow mask a shuffle left in a target's alpha, averaged before the first draw that blends by
         // it (softMaskFragment). Once per mask.
@@ -3095,7 +3357,7 @@ namespace
             const float radius = (1.0f + 2.0f * strength) * float(sc);
             const uint32_t rows = std::min(t.color->height, std::max(t.usedRows, 1u) * sc);
             const auto z = depths.find(targetKey(zbp, fbw));
-            if (!softMaskPipeline || !t.color || z == depths.end() || !z->second.texture ||
+            if (!softMaskPipeline || !copyAlphaPipeline || !t.color || z == depths.end() || !z->second.texture ||
                 z->second.texture->width != t.color->width || z->second.texture->height != t.color->height)
                 return;
             endPass();
@@ -3103,15 +3365,14 @@ namespace
             if (!softMaskCopy || softMaskCopy->width != t.color->width || softMaskCopy->height != t.color->height)
             {
                 gpu::TextureDesc d;
-                d.format = t.color->format;
+                d.format = gpu::Format::R8; // the mask alone: a quarter of the memory to write and to search
                 d.width = t.color->width;
                 d.height = t.color->height;
+                d.usage = gpu::RenderTarget | gpu::ShaderRead;
                 d.storage = gpu::Storage::Private;
                 softMaskCopy = device->newTexture(d);
             }
-            auto blit = commandBuffer->blit();
-            blit->copyTexture(t.color, 0, 0, t.color->width, rows, softMaskCopy, 0, 0);
-            blit->end();
+            drawCopy(copyAlphaPipeline, t.color, softMaskCopy, rows);
             gpu::PassDesc pass;
             pass.color = t.color;
             pass.colorLoad = gpu::Load::Load;
@@ -3135,7 +3396,7 @@ namespace
         void ensureSceneAo(Target &t)
         {
             const float strength = optionAo.load(std::memory_order_relaxed);
-            if (strength <= 0.0f || !t.sceneValid || !t.sceneDepthValid || t.sceneHasAo || !aoPipeline || !aoUpsamplePipeline || !aoReduceDepthPipeline || !aoReducePipeline || !aoMedianPipeline)
+            if (strength <= 0.0f || !t.sceneValid || !t.sceneDepthValid || t.sceneHasAo || !aoDepthPipeline || !aoPipeline || !aoUpsamplePipeline || !aoReduceDepthPipeline || !aoReducePipeline || !aoMedianPipeline)
                 return;
             // The occlusion is worked out at the game's resolution, then filtered up. PS2X_GS_NATIVE_AO_DIVISOR=<n>: n times
             // smaller than the target instead (2 at 4x: twice the game's resolution; measured no steadier, and dearer).
@@ -3154,18 +3415,43 @@ namespace
             }
             endPass();
             ensureCommandBuffer();
+            {
+                const TimedSection section(*this, "ambient occlusion: Z");
+                if (!aoDepth || aoDepth->width != w || aoDepth->height != h)
+                {
+                    gpu::TextureDesc d;
+                    d.format = gpu::Format::Depth32F;
+                    d.width = w;
+                    d.height = h;
+                    d.usage = gpu::RenderTarget | gpu::ShaderRead;
+                    d.storage = gpu::Storage::Private;
+                    aoDepth = device->newTexture(d);
+                }
+                gpu::PassDesc pass;
+                pass.depth = aoDepth;
+                pass.depthLoad = gpu::Load::DontCare;
+                auto quad = commandBuffer->renderPass(pass);
+                const float uniforms[4] = {float(factor), 0.0f, 0.0f, 0.0f};
+                quad->setPipeline(aoDepthPipeline);
+                quad->setDepthState(depthState(false, false, true));
+                quad->setFragmentTexture(t.sceneDepth, 0);
+                quad->setFragmentBytes(uniforms, sizeof(uniforms));
+                quad->draw(gpu::Primitive::Triangle, 0, 3);
+                quad->end();
+            }
             // The reference Z of the frame (see aoMedianFragment): the nearest Z of 8x8-pixel blocks of the game's
             // resolution, then of 64x64 blocks, then their median, in one pixel.
             gpu::TextureRef nearest;
             {
                 const TimedSection section(*this, "ambient occlusion: reference Z");
-                uint32_t rw = t.sceneDepth->width, rh = t.sceneDepth->height;
-                gpu::TextureRef from = t.sceneDepth;
+                uint32_t rw = aoDepth->width, rh = aoDepth->height;
+                const uint32_t perPixel = std::max(sc / factor, 1u); // pixels of that Z per pixel of the game's
+                gpu::TextureRef from = aoDepth;
                 // Steps: nearest Z of 8x8 game pixels, of 8x8 of those, each block's Z if it is not above the median
                 // (aoMedianFragment), and the largest of those.
                 for (int step = 0; step < 4; ++step)
                 {
-                    const uint32_t block = step == 0 ? 8u * sc : step == 1 ? 8u : step == 2 ? 1u : std::max(rw, rh);
+                    const uint32_t block = step == 0 ? 8u * perPixel : step == 1 ? 8u : step == 2 ? 1u : std::max(rw, rh);
                     rw = step == 3 ? 1u : std::max(1u, (rw + block - 1u) / block);
                     rh = step == 3 ? 1u : std::max(1u, (rh + block - 1u) / block);
                     gpu::TextureRef &to = aoReduced[step];
@@ -3184,7 +3470,7 @@ namespace
                     auto quad = commandBuffer->renderPass(pass);
                     quad->setPipeline(step == 0 ? aoReduceDepthPipeline : step == 2 ? aoMedianPipeline : aoReducePipeline);
                     quad->setFragmentTexture(from, 0);
-                    const float limit[4] = {t.sceneZLimit, float(block), float(step == 0 ? sc : 1u), step == 3 ? 1.0f : 0.0f}; // step 3: mean
+                    const float limit[4] = {t.sceneZLimit, float(block), float(step == 0 ? perPixel : 1u), step == 3 ? 1.0f : 0.0f}; // step 3: mean
                     quad->setFragmentBytes(limit, sizeof(limit));
                     quad->draw(gpu::Primitive::Triangle, 0, 3);
                     quad->end();
@@ -3209,6 +3495,12 @@ namespace
                             clear.colorLoad = gpu::Load::Clear;
                             commandBuffer->renderPass(clear)->end();
                         }
+                    // One step per frame, however often the frame's occlusion is worked out.
+                    if (aoFollowedFrame != frameIndex)
+                    {
+                        aoFollowedFrame = frameIndex;
+                        aoFollowedNext ^= 1u;
+                    }
                     const gpu::TextureRef &previous = aoFollowed[aoFollowedNext ^ 1u], &out = aoFollowed[aoFollowedNext];
                     gpu::PassDesc pass;
                     pass.color = out;
@@ -3222,7 +3514,6 @@ namespace
                     quad->draw(gpu::Primitive::Triangle, 0, 3);
                     quad->end();
                     nearest = out;
-                    aoFollowedNext ^= 1u;
                 }
                 // PS2X_GS_NATIVE_AO_DEBUG=1 (diagnostic): print the nearest Z found and the Z at a few points.
                 if (GS_ENV_FLAG("PS2X_GS_NATIVE_AO_DEBUG"))
@@ -3279,10 +3570,10 @@ namespace
                 auto quad = commandBuffer->renderPass(pass);
                 // PS2X_GS_NATIVE_AO_RADIUS: the sampling radius in pixels of the game's own resolution (default 10).
                 static const float radius = [] { const char *v = std::getenv("PS2X_GS_NATIVE_AO_RADIUS"); const float r = v ? float(std::atof(v)) : 10.0f; return std::clamp(r, 1.0f, 64.0f); }();
-                const float uniforms[4] = {radius * float(sc), strength, float(factor), t.sceneZLimit};
+                const float uniforms[4] = {radius * float(sc) / float(factor), strength, float(factor), t.sceneZLimit};
                 quad->setScissor(0, 0, w, std::min(h, (std::max(t.usedRows, 1u) * sc + factor - 1u) / factor));
                 quad->setPipeline(aoPipeline);
-                quad->setFragmentTexture(t.sceneDepth, 0);
+                quad->setFragmentTexture(aoDepth, 0);
                 quad->setFragmentTexture(nearest, 1);
                 quad->setFragmentBytes(uniforms, sizeof(uniforms));
                 quad->draw(gpu::Primitive::Triangle, 0, 3);
@@ -3294,7 +3585,7 @@ namespace
                 pass.color = t.scene;
                 pass.colorLoad = gpu::Load::Load;
                 auto quad = commandBuffer->renderPass(pass);
-                const float uniforms[4] = {float(factor), 0.0f, 0.0f, 0.0f};
+                const float uniforms[4] = {float(factor), t.sceneZLimit, 0.0f, 0.0f};
                 quad->setScissor(0, 0, t.scene->width, std::min(t.scene->height, std::max(t.usedRows, 1u) * sc)); // the rows the game uses
                 quad->setPipeline(aoUpsamplePipeline);
                 quad->setFragmentTexture(t.ao, 0);
@@ -3368,7 +3659,11 @@ namespace
             const bool zmask = ((ctx.zbuf >> 32) & 1u) != 0u;
             const uint32_t test = uint32_t(ctx.test);
             if (!splitting && sceneEffectsOn())
+            {
                 noteSceneBatch(fbp, fbw, psm, test, zbp, uint32_t(ctx.zbuf >> 24) & 0xFu);
+                if (awaitedDepth && !zmask)
+                    settleSceneDepth(depth(zbp, fbw).texture);
+            }
             // A draw blending by the destination's alpha (C = Ad): the light pass reading a shadow mask.
             if (!splitting && (batch.mode & 0x40u) != 0u && ((uint32_t(ctx.alpha) >> 4) & 3u) == 1u && chunk && batch.vertexCount != 0u)
                 softenMask(fbp, fbw, zbp);
@@ -3546,6 +3841,7 @@ namespace
                     // The texture is something that was drawn: sample the target itself.
                     Target &from = found->second;
                     refreshTarget(from, from.psm);
+                    noteHeldPicture(from, destination);
                     source = from.color;
                     if (&from == &destination && batch.selfFetch)
                         source = fallbackTexture; // the shader takes the texel from the pixel it is drawing
@@ -3688,6 +3984,8 @@ namespace
             u.blendC = uint32_t(ctx.alpha >> 4) & 3u;
             u.blendD = uint32_t(ctx.alpha >> 6) & 3u;
             u.fix = uint32_t(ctx.alpha >> 32) & 0xFFu;
+            if (batch.grain)
+                u.fix = uint32_t(std::lround(float(u.fix) * optionGrain.load(std::memory_order_relaxed)));
             u.atst = (test >> 1) & 7u;
             u.aref = (test >> 4) & 0xFFu;
             u.fbmask = uint32_t(ctx.frame >> 32) | (psm == 1u ? 0xFF000000u : 0u);
@@ -3776,7 +4074,9 @@ namespace
                 else
                 {
                     ++genericDraws;
-                    wanted = opaque && u.fbmask == 0u ? opaquePipeline : pipeline;
+                    wanted = !opaque ? nullptr : u.fbmask == 0u ? opaquePipeline : opaqueStandIn(byteWriteMask(u.fbmask));
+                    if (!wanted)
+                        wanted = pipeline;
                 }
                 if (wanted != boundPipeline)
                 {
@@ -3803,6 +4103,15 @@ namespace
                     FillStat &f = g_fillStats[key];
                     f.pixels += area * double(scale) * double(scale);
                     f.draws += 1;
+                }
+                static const bool drawTimes = GS_ENV_FLAG("PS2X_GS_NATIVE_DRAW_TIMES");
+                if (drawTimes)
+                {
+                    char name[256];
+                    std::snprintf(name, sizeof name, "%s x%u tme=%u tfx=%u tcc=%u idx=%u lin=%u box=%u down=%u self=%u fge=%u blend=%u%u%u%u/%u/%u atst=%u/%u amode=%u wmode=%u zt=%u zw=%u mask=%08x mip=%u wrap=%u%u",
+                                  wanted == pipeline ? "generic" : opaque ? "opaque" : wanted && passes ? (fixedBlend ? "hw/fetch" : "fetch") : "?", passes, u.tme, u.tfx, u.tcc, u.texIndexed, u.texLinear, u.texBox, u.nativeTexel, u.texSelf, u.fge,
+                                  u.blendA, u.blendB, u.blendC, u.blendD, u.fix, u.abe, u.atst, u.aref, alphaMode, writeMode, depthTest ? 1u : 0u, depthWrite ? 1u : 0u, u.fbmask, u.maxLevel, u.wrapU, u.wrapV);
+                    encoder->label(name);
                 }
                 for (uint32_t pass = 0; pass < passes; ++pass)
                     encoder->draw(type == 0u ? gpu::Primitive::Point : type <= 2u ? gpu::Primitive::Line : gpu::Primitive::Triangle, batch.firstVertex, batch.vertexCount);
@@ -4190,6 +4499,13 @@ extern "C" __attribute__((visibility("default"))) void black_native_gs_set_optio
 {
     if (handle && key)
         renderer(handle).setOption(key, value);
+}
+
+// How long ago (ns) the oldest work the GPU has not finished was handed to it; 0 when it has none. Any thread.
+extern "C" __attribute__((visibility("default"))) uint64_t black_native_gs_oldest_work()
+{
+    std::lock_guard<std::mutex> lock(g_unfinishedMutex);
+    return g_unfinished.empty() ? 0u : nowNs() - g_unfinished.front();
 }
 
 extern "C" __attribute__((visibility("default"))) const GSParallelAPI *black_parallel_gs_api()

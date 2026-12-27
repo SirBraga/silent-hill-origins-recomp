@@ -38,3 +38,7 @@ The user said that every modern graphics effect added to the native renderer mus
   - Why it is an enhancement: the jagged edges are the game's own (8-bit light depth with an alpha-test compare); the paraLLEl-GS reference shows the same steps.
   - Cost: about 1.8 ms at 3x. Per-draw area softening was slower because of pass breaks on TBDR.
 - Present area filter (default on; `PS2X_GS_NATIVE_PRESENT_BILINEAR=1` restores the old behaviour): up to 4x4 taps when the internal resolution is larger than the window. The user's MSAA request was answered with this instead.
+- Bloom and film grain (2026-12-26), both optional ("bloom", "grain"):
+  - Bloom: `runBloom`/`bloomFragment`. Bright pass on min(shown picture, scene copy), so text and menus do not glow and fades dim it; five halved sizes, added over the presented picture.
+  - Grain: the game's 128x128 PSMT4 sprite blended by FIX; the option scales FIX. It also lifts the blacks (~7 levels of 255), so less grain is a darker, more contrasted picture. It is the setting that changes the look the most.
+  - Tried and dropped: Catmull-Rom plus generated mip levels for the 3D textures. No visible difference at 4x, even without the grain.

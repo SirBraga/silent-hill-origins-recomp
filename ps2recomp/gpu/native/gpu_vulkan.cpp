@@ -77,6 +77,8 @@ namespace gpu
             {
             case Format::RGBA8: return VK_FORMAT_R8G8B8A8_UNORM;
             case Format::BGRA8: return VK_FORMAT_B8G8R8A8_UNORM;
+            case Format::R8: return VK_FORMAT_R8_UNORM;
+            case Format::RG8: return VK_FORMAT_R8G8_UNORM;
             case Format::Depth32F: return VK_FORMAT_D32_SFLOAT;
             case Format::BC1: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
             case Format::BC3: return VK_FORMAT_BC3_UNORM_BLOCK;
@@ -404,6 +406,9 @@ namespace gpu
             SamplerRef sampler;
             bool setDirty = true, offsetDirty = true;
             VkDescriptorSet set = VK_NULL_HANDLE;
+            std::string name; // for DrawTimes
+            void label(const char *text) override { name = text; }
+            void drawNow(Primitive primitive, uint32_t first, uint32_t count);
 
             void setPipeline(const PipelineRef &p) override;
             void setDepthState(const DepthStateRef &s) override
@@ -486,6 +491,82 @@ namespace gpu
             bool finished = false;
         };
 
+        // PS2X_GS_NATIVE_DRAW_TIMES=1 (diagnostic): the GPU time of every draw and copy, and the pixels its shader ran for,
+        // added up by name and printed at the end. Timestamps at the bottom of the pipe: a draw's own time is what it
+        // adds after the ones before it.
+        struct DrawTimes
+        {
+            static constexpr uint32_t kMost = 2048u;
+            VkQueryPool stamps = VK_NULL_HANDLE, pixels = VK_NULL_HANDLE;
+            std::vector<std::string> names;
+            static bool wanted()
+            {
+                static const bool on = std::getenv("PS2X_GS_NATIVE_DRAW_TIMES") != nullptr;
+                return on;
+            }
+            void create(VkDevice device, VkCommandBuffer cb)
+            {
+                VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+                info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                info.queryCount = kMost * 2u;
+                vkCreateQueryPool(device, &info, nullptr, &stamps);
+                info.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
+                info.queryCount = kMost;
+                info.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT | VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
+                vkCreateQueryPool(device, &info, nullptr, &pixels);
+                vkCmdResetQueryPool(cb, stamps, 0, kMost * 2u);
+                vkCmdResetQueryPool(cb, pixels, 0, kMost);
+            }
+            bool begin(VkCommandBuffer cb, const std::string &name)
+            {
+                if (!stamps || names.size() >= kMost)
+                    return false;
+                const uint32_t at = uint32_t(names.size());
+                names.push_back(name);
+                vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stamps, at * 2u);
+                vkCmdBeginQuery(cb, pixels, at, 0);
+                return true;
+            }
+            void end(VkCommandBuffer cb)
+            {
+                const uint32_t at = uint32_t(names.size()) - 1u;
+                vkCmdEndQuery(cb, pixels, at);
+                vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stamps, at * 2u + 1u);
+            }
+            struct Total
+            {
+                double ms = 0.0, pixels = 0.0, primitives = 0.0;
+                uint64_t draws = 0;
+            };
+            struct Totals : std::map<std::string, Total>
+            {
+                ~Totals()
+                {
+                    std::vector<std::pair<std::string, Total>> all(begin(), end());
+                    std::sort(all.begin(), all.end(), [](const auto &a, const auto &b) { return a.second.ms > b.second.ms; });
+                    for (const auto &[name, t] : all)
+                        std::fprintf(stderr, "[draw] %9.3f ms %9.3f Mpx %7.0f primitives %6llu draws  %s\n", t.ms, t.pixels / 1e6, t.primitives, (unsigned long long)t.draws, name.c_str());
+                }
+            };
+            void collect(VkDevice device, double tick)
+            {
+                static Totals totals; // the retire thread only
+                for (uint32_t i = 0; i < names.size(); ++i)
+                {
+                    uint64_t at[2] = {}, count[2] = {};
+                    vkGetQueryPoolResults(device, stamps, i * 2u, 2, sizeof(at), at, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+                    vkGetQueryPoolResults(device, pixels, i, 1, sizeof(count), count, sizeof(count), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+                    Total &t = totals[names[i]];
+                    t.ms += double(at[1] - at[0]) * tick / 1e6;
+                    t.primitives += double(count[0]);
+                    t.pixels += double(count[1]);
+                    ++t.draws;
+                }
+                vkDestroyQueryPool(device, stamps, nullptr);
+                vkDestroyQueryPool(device, pixels, nullptr);
+            }
+        };
+
         struct Retired
         {
             VkFence fence = VK_NULL_HANDLE;
@@ -498,6 +579,7 @@ namespace gpu
             std::vector<std::function<void(double, double)>> handlers;
             std::shared_ptr<Completion> completion;
             double submitted = 0.0;
+            DrawTimes times;
         };
 
         class VulkanCommandBuffer final : public CommandBuffer
@@ -600,6 +682,7 @@ namespace gpu
             VkQueue queue = VK_NULL_HANDLE;
             std::mutex queueMutex;
             Allocator allocator;
+            double timestampPeriod = 1.0; // nanoseconds
             bool rasterOrder = false; // VK_EXT/ARM_rasterization_order_attachment_access
             bool dynamicDepth = false; // VK_EXT_extended_dynamic_state: depth test/write/compare set per draw
             bool anisotropy = false, bc = false, dualSourceBlend = false;
@@ -907,6 +990,7 @@ namespace gpu
             features.largePoints = supported.largePoints;
             features.textureCompressionBC = supported.textureCompressionBC;
             features.dualSrcBlend = supported.dualSrcBlend;
+            features.pipelineStatisticsQuery = supported.pipelineStatisticsQuery;
             dualSourceBlend = supported.dualSrcBlend == VK_TRUE;
             anisotropy = supported.samplerAnisotropy == VK_TRUE;
             bc = supported.textureCompressionBC == VK_TRUE;
@@ -983,6 +1067,7 @@ namespace gpu
             const uint32_t white = 0xFFFFFFFFu;
             replaceRegion(dummy, 0, 0, 0, 1, 1, &white, 4);
             dummySampler = sampler(SamplerDesc{});
+            timestampPeriod = double(properties.limits.timestampPeriod);
             std::fprintf(stderr, "[native-gs] vulkan: %s, rasterization order %s\n", properties.deviceName, rasterOrder ? "yes" : "no (barriers)");
             return true;
         }
@@ -1308,7 +1393,7 @@ namespace gpu
         {
             static const std::map<std::string, std::string> names = {
                 {"vertexMain", "vs_main"}, {"quadVertex", "vs_quad"}, {"fragmentMain", "fs_main"}, {"fragmentOpaque", "fs_opaque"},
-                {"shuffleFragment", "fs_shuffle"}, {"presentFragment", "fs_present"}, {"aoFragment", "fs_ao"}, {"aoUpsampleFragment", "fs_ao_upsample"}, {"softMaskFragment", "fs_soft_mask"}, {"aoReduceDepthFragment", "fs_ao_reduce_depth"}, {"aoReduceFragment", "fs_ao_reduce"}, {"aoMedianFragment", "fs_ao_median"}, {"aoSmoothFragment", "fs_ao_smooth"}, {"smaaEdgeFragment", "fs_smaa_edge"}, {"smaaWeightFragment", "fs_smaa_weight"}, {"smaaBlendFragment", "fs_smaa_blend"}, {"depthAsColorFragment", "fs_depth_as_color"},
+                {"shuffleFragment", "fs_shuffle"}, {"presentFragment", "fs_present"}, {"copyFragment", "fs_copy"}, {"copyAlphaFragment", "fs_copy_alpha"}, {"aoDepthFragment", "fs_ao_depth"}, {"aoFragment", "fs_ao"}, {"aoUpsampleFragment", "fs_ao_upsample"}, {"softMaskFragment", "fs_soft_mask"}, {"aoReduceDepthFragment", "fs_ao_reduce_depth"}, {"aoReduceFragment", "fs_ao_reduce"}, {"aoMedianFragment", "fs_ao_median"}, {"aoSmoothFragment", "fs_ao_smooth"}, {"bloomFragment", "fs_bloom"}, {"smaaEdgeFragment", "fs_smaa_edge"}, {"smaaWeightFragment", "fs_smaa_weight"}, {"smaaBlendFragment", "fs_smaa_blend"}, {"depthAsColorFragment", "fs_depth_as_color"},
                 {"alphaNibbleFragment", "fs_nibble"}, {"fragmentHwBlend", "fs_hwblend"}, {"depthCopyFragment", "fs_depth_copy"}, {"depthCopyClearFragment", "fs_depth_copy_clear"}};
             const auto found = names.find(function);
             if (found == names.end())
@@ -1341,7 +1426,7 @@ namespace gpu
             // Triangles are what almost everything draws: built now, so a failure shows here. The kind of pass is the one
             // it will be drawn in: every RGBA8 target can be read as the pixel being drawn (newTexture), whether this
             // shader does so or not, and a window's image (BGRA8) cannot.
-            if (!out->get(Primitive::Triangle, desc.color == Format::RGBA8))
+            if (!out->get(Primitive::Triangle, desc.color != Format::BGRA8 && desc.color != Format::Invalid))
                 return nullptr;
             return out;
         }
@@ -1661,6 +1746,8 @@ namespace gpu
             begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             vkBeginCommandBuffer(out->cb, &begin);
             out->retired->completion = out->completion;
+            if (DrawTimes::wanted())
+                out->retired->times.create(device, out->cb);
             return out;
         }
 
@@ -1680,10 +1767,16 @@ namespace gpu
 
         void VulkanCommandBuffer::fullBarrier()
         {
+            // The GPU writes only through attachments and transfers here, and reads what it wrote only in fragment shaders,
+            // attachments and transfers (vertices and uniforms are written by the CPU). Naming those stages instead of
+            // ALL_COMMANDS lets the next pass's vertices start while this one ends.
             VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-            barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+            barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            const VkPipelineStageFlags written = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                                 VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+            vkCmdPipelineBarrier(cb, written, written | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
         }
 
         bool VulkanCommandBuffer::uniformSlice(const void *data, size_t size, VkBuffer &buffer, uint32_t &offset)
@@ -1943,6 +2036,14 @@ namespace gpu
             if (!pipeline || count == 0)
                 return;
             prepare(primitive);
+            const bool timed = DrawTimes::wanted() && owner->retired->times.begin(cb, name.empty() ? pipeline->desc.fragment : name);
+            drawNow(primitive, first, count);
+            if (timed)
+                owner->retired->times.end(cb);
+        }
+
+        void VulkanRenderEncoder::drawNow(Primitive primitive, uint32_t first, uint32_t count)
+        {
             const bool reads = pipeline->readsDestination && withInput;
             if (!reads || owner->owner->rasterOrder)
             {
@@ -2022,7 +2123,10 @@ namespace gpu
             region.dstSubresource = {b->aspect, 0, 0, 1};
             region.dstOffset = {int32_t(dx), int32_t(dy), 0};
             region.extent = {w, h, 1};
+            const bool timed = DrawTimes::wanted() && owner->retired->times.begin(cb, "copy " + std::to_string(w) + "x" + std::to_string(h) + (a->aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? " depth" : " color"));
             vkCmdCopyImage(cb, a->image, VK_IMAGE_LAYOUT_GENERAL, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+            if (timed)
+                owner->retired->times.end(cb);
             owner->retired->keep.push_back(from);
             owner->retired->keep.push_back(to);
         }
@@ -2121,6 +2225,8 @@ namespace gpu
                 }
                 vkWaitForFences(device, 1, &next->fence, VK_TRUE, UINT64_MAX);
                 const double end = hostSeconds();
+                if (next->times.stamps)
+                    next->times.collect(device, timestampPeriod);
                 for (auto &handler : next->handlers)
                     handler(next->submitted, end);
                 vkDestroyFence(device, next->fence, nullptr);

@@ -47,13 +47,25 @@ C++ nativo.
   `PS2X_GS_NATIVE_MESH_VERIFY=1` compara. O caminho do Metal ainda não foi compilado com isso.
 - **EE, cadeias de DMA:** a cadeia da VIF1 é percorrida enquanto é montada (`ps2_vif1_scan.h`, `PS2X_VIF1_SCAN_VERIFY=1`) e
   os buffers são reaproveitados (`PS2X_DMA_CHAIN_VERIFY=1`).
+- **EE, velocidade** (2026-12-26): o código gerado cobra o tempo que cada instrução levava no PS2, e o jogo dormia até alcançá-lo: 85 a
+  100 ms sem quadro novo em cada porta, para ~10 ms de trabalho. `PS2X_EE_SPEED` (1 a 16, padrão 4; 1 = console) deixa o código do jogo
+  mais rápido sem mexer em vblank, timers, IOP e som; nas portas sobra um quadro atrasado (33 ms). Com o cartão de memória em uso volta
+  a 1× (`ps2xEeConsoleSpeedFor`, chamada em `RPC.cpp`): o menu de salvar consulta o cartão sem parar e o som corria 1,6× rápido demais.
+  Medir: `PS2X_EE_HITCH_LOG=45`; "pace" é o tempo dormido de propósito.
+- **Mais de 60 quadros** (2026-12-26, launcher: 30/60/120/Monitor, padrão 60): `PS2X_VBLANK_HZ=<61..240>` com `SHO_VSYNC_INTERVAL=1`.
+  O piso de 1/60 s que o jogo dá à duração do quadro (0x1D6EA0) vira a duração do vblank (`PATCHES` em `ee_postprocess.py`).
+  Vídeos e cartão de memória pedem de volta os 60 vblanks (`ps2xConsoleBlanksFor`); quem conta vblanks como relógio usa
+  `ps2xFieldsQ32`. Acima de 60, um vblank atrasado vale o tempo que passou: o PC fraco perde quadros, não velocidade.
+  Se a placa não acompanha, o vblank espera (`ps2xPictureBehindNs`, 10 ms): sem isso a fila enchia e o jogo parava até 0,7 s.
+  GTX 1660 Ti, 4× com todos os efeitos: estrada ~155; sala de exame 131 a 155 (a placa é o limite, ~7,3 ms por quadro).
 - **Cheats** (menu ESC > Cheats): `ps2recomp/overrides/sho_cheats.cpp` registra a página em `ps2_cheats.h`; o menu só
   desenha o que foi registrado. Desligados por padrão e não são salvos. A tabela de cheats dos desenvolvedores
   (0x338758) ficou no jogo, mas só é enviada ao entrar numa área; por isso os cheats são aplicados a cada quadro.
   Teste: `ps2recomp/diagnostics/sho_cheats_test.cpp` (comando no topo do arquivo); com o jogo aberto,
   `SHO_CHEATS=<nomes>` e `SHO_CHEATS_TRACE=1`. Falta confirmar em combate: morte com um golpe, munição e desgaste.
-- **Efeitos opcionais:** nitidez (CAS), oclusão de ambiente (a partir do Z) e SMAA. Todos são calculados sobre uma
-  cópia da cena 3D tirada antes do 2D do jogo.
+- **Efeitos opcionais:** nitidez (CAS), oclusão de ambiente (a partir do Z), SMAA e halo das luzes (`PS2X_GS_NATIVE_BLOOM`, 0..1).
+  Todos são calculados sobre uma cópia da cena 3D tirada antes do 2D do jogo. À parte: `PS2X_GS_NATIVE_GRAIN` (0..1, 1 = original)
+  reduz o granulado que o próprio jogo desenha.
 
 ## Pendências, em ordem
 
@@ -63,13 +75,21 @@ C++ nativo.
    ocorreu mais (ver Resolvidas).
    A issue #5 mostra algo parecido no Windows: a caixa "sem jogo salvo" aparece, mas o texto dela não. Não reproduzido
    na GTX 1660 Ti (o texto sai certo).
-3. **AO some nas transições de sala:** correção provável no código (quadro parado mantém os efeitos); falta um dump
-   de uma transição para confirmar.
-4. **EE, escalonador:** cerca de 12% da thread do jogo. O resto do perfil é plano (as 10 funções mais pesadas do jogo somam 12
+3. **EE, escalonador:** cerca de 12% da thread do jogo. O resto do perfil é plano (as 10 funções mais pesadas do jogo somam 12
    a 13%).
-5. **Meta: 120 fps reais** (mais quadros de verdade, sem acelerar o jogo).
+4. **Meta: 120 fps reais** (mais quadros de verdade, sem acelerar o jogo).
 
 Resolvidas:
+- **Lag em salas específicas** (2026-12-26): duas causas, ambas no renderizador. (1) Os efeitos opcionais custavam ~4 ms por quadro em 4×, quase
+  o mesmo que o jogo (~4,8 ms: ele pinta a tela ~23 vezes na sala de exame, sem comando defeituoso). Agora ~2,4 ms: a oclusão lê o Z do jogo
+  antes do primeiro desenho que o altera (`settleSceneDepth`) em vez de copiá-lo, o SMAA só procura onde há borda (`smaaMask`), o halo é
+  espalhado pequeno e `fullBarrier` nomeia os estágios. (2) Ao entrar numa sala, enquanto os shaders compilavam, desenhava o genérico que lê o
+  destino, e `OverlapRun` testava ~11 mil triângulos na CPU (15 ms). Agora o substituto usa a mesma mistura fixa (`standInPipeline`). Na troca
+  de andar do elevador o buraco foi de 49-66 para 34-42 ms; sobra um quadro atrasado, do ritmo do jogo.
+  Em aberto: em 2 de 18 corridas do roteiro `salvar` a 120, o toque no ponto de salvar não abriu a tela; nunca se repetiu depois.
+- **AO sumia nas transições de sala** (2026-12-26): ao sair de uma sala, o jogo copia o último quadro para a área do Z (bloco 7168) e o
+  redesenha em 2D, cada vez mais escuro, por ~50 quadros; sem 3D novo, os efeitos caíam no 6º. Agora a cena 3D e a oclusão acompanham
+  a cópia (`keepSceneOfCopy`) e o redesenho (`noteHeldPicture`). Gravar uma porta: `toolchains/scripts/gfx_porta.py`.
 - **Bloco branco no menu com a ISO traduzida por fãs:** o menu dela tem 8 texturas próprias, e a nossa tradução trocava por 4.
   Corrigido em `launcher/src/cd_overlay.cpp`.
 - **Textura piscando na lateral:** não apareceu mais no teste de 2026-12-26. A causa nunca foi identificada; se voltar, anotar

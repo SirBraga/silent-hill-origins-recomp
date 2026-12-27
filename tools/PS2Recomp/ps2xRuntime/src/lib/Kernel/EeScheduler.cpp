@@ -24,6 +24,8 @@
 #include <mach/mach_time.h>
 #endif
 
+uint32_t ps2xVblankHz() noexcept;
+
 namespace
 {
     bool interruptInvocationActive(const GuestThread *thread)
@@ -54,13 +56,24 @@ namespace
     constexpr uint32_t WEF_CLEAR_ALL = 0x20u;
     // Vertical blanks per second. The console has 60; PS2X_VBLANK_HZ=120 doubles them, for a game whose logic measures
     // the frame length and shows one frame per blank: it then draws 120 real frames a second at its normal speed.
-    const uint32_t kVBlankMicroseconds = []
+    // The rate goes back to the console's while ps2xConsoleBlanksFor() asks for it, so the length of a blank and the
+    // console's fields it is worth (in 1/2^32) are those of the one under way. Only the EE thread touches them.
+    uint32_t g_blankHz = 0u;
+    uint64_t g_blankMicroseconds = 16667u, g_fieldsQ32 = 0u, g_consoleBlanksRequest = 0u, g_consoleBlanksUntil = 0u;
+    uint64_t g_blankFieldsQ32 = 1ull << 32u;
+    // The picture may be this far behind before the game waits. A longer queue keeps the GPU full, and Windows then takes it
+    // away for ~40 ms at a time for the other programs: 110 frames a second either way, but in jerks (measured at 25 and 15).
+    constexpr uint64_t kPictureBehindNs = 10000000u;
+    constexpr auto kLongestPictureWait = std::chrono::milliseconds(50);
+    constexpr uint64_t kMaxLongerBlankMicroseconds = 100000u; // a longer stop is not a slow stretch
+
+    void setBlankRate(uint32_t hz)
     {
-        const char *value = std::getenv("PS2X_VBLANK_HZ");
-        const long hz = value ? std::strtol(value, nullptr, 10) : 60;
-        return hz > 60 && hz <= 240 ? static_cast<uint32_t>((1000000 + hz / 2) / hz) : 16667u;
-    }();
-    const auto kVBlankPeriod = std::chrono::microseconds(kVBlankMicroseconds);
+        g_blankHz = hz;
+        g_blankMicroseconds = hz > 60u ? (1000000u + hz / 2u) / hz : 16667u;
+        g_blankFieldsQ32 = (60ull << 32u) / hz;
+    }
+    std::chrono::microseconds blankPeriod() { return std::chrono::microseconds(g_blankMicroseconds); }
 
     // The vertical blank follows the real screen when it can. A timer of our own at 60 Hz and a screen at 60 or
     // 120 Hz drift against each other, and every so often a frame lands on the wrong refresh (shown twice, or late).
@@ -114,10 +127,10 @@ namespace
     {
         startDisplayClock();
         const int64_t period = g_displayPeriodNs.load(std::memory_order_relaxed), refresh = g_displayRefreshNs.load(std::memory_order_relaxed);
-        const int64_t wanted = std::chrono::duration_cast<std::chrono::nanoseconds>(kVBlankPeriod).count();
+        const int64_t wanted = std::chrono::duration_cast<std::chrono::nanoseconds>(blankPeriod()).count();
         const int64_t steps = period > 0 ? int64_t(std::llround(double(wanted) / double(period))) : 0;
         if (steps < 1 || std::llabs(steps * period - wanted) * 100 > wanted || steadyNowNs() - g_displaySeenNs.load(std::memory_order_relaxed) > 500000000ll)
-            return previous + kVBlankPeriod; // no screen clock, or not a multiple of the blank rate
+            return previous + blankPeriod(); // no screen clock, or not a multiple of the blank rate
         static bool announced = false;
         if (!announced)
         {
@@ -259,9 +272,25 @@ namespace
         return std::chrono::seconds(wholeSeconds) + std::chrono::nanoseconds(remainingNanoseconds);
     }
 
-    const uint64_t kVBlankPeriodCycles = microsecondsToEeCycles(kVBlankMicroseconds);
-    constexpr uint64_t kVBlankDurationCycles = microsecondsToEeCycles(500u);
-    constexpr uint64_t kAlarmTickCycles = microsecondsToEeCycles(kAlarmTickMicroseconds);
+    // PS2X_EE_SPEED=<1..16> (default 4; 1 is the console): how many times faster than the console's processor the game's code runs. The generated code
+    // charges what each instruction took there, and the blanks wait for the clock those charges move, so at 1 a load that
+    // kept the console busy for five blanks takes five here too, most of them asleep (Silent Hill Origins' doors: 85 to
+    // 100 ms without a new frame for 10 ms of work; 33 ms at 2, one late frame at 4, no better at 8). m_eeCycle counts cycles of the
+    // faster processor; everything that measures time (blanks, alarms, EE timers, the IOP) keeps the console's rate.
+    const uint64_t kEeSpeed = []
+    {
+        const char *value = std::getenv("PS2X_EE_SPEED");
+        const unsigned long speed = value ? std::strtoul(value, nullptr, 10) : 4ul;
+        return static_cast<uint64_t>(std::clamp(speed, 1ul, 16ul));
+    }();
+    uint64_t blankPeriodCycles() { return microsecondsToEeCycles(g_blankMicroseconds) * kEeSpeed; }
+    const uint64_t kVBlankDurationCycles = microsecondsToEeCycles(500u) * kEeSpeed;
+    const uint64_t kAlarmTickCycles = microsecondsToEeCycles(kAlarmTickMicroseconds) * kEeSpeed;
+    const uint64_t kTimeSliceCycles = EeScheduler::kDefaultTimeSliceCycles * kEeSpeed;
+
+    // The console's speed for a while (ps2xEeConsoleSpeedFor): up to g_consoleSpeedUntil the clock is charged kEeSpeed
+    // times the work done, batch by batch. Only the EE thread touches this state.
+    uint64_t g_consoleSpeedUntil = 0u, g_consoleSpeedRequest = 0u, g_accountedWork = 0u;
 
     template <typename Map>
     int allocatePositiveId(int &nextId, const Map &objects)
@@ -279,6 +308,42 @@ namespace
         } while (candidate != first);
         return 0;
     }
+}
+
+// Vertical blanks per second: 60, or PS2X_VBLANK_HZ. For clocks that count blanks but mean the console's fields.
+uint32_t ps2xVblankHz() noexcept
+{
+    static const uint32_t rate = [] // read here: other files' constants may ask before this file's are set
+    {
+        const char *value = std::getenv("PS2X_VBLANK_HZ");
+        const long hz = value ? std::strtol(value, nullptr, 10) : 60;
+        return hz > 60 && hz <= 240 ? static_cast<uint32_t>(hz) : 60u;
+    }();
+    return rate;
+}
+
+// The game's code runs at the console's speed for the next `microseconds` of its time (PS2X_EE_SPEED otherwise). For code
+// that asks the IOP the same thing over and over: every request runs the IOP ahead of the EE's clock, and a faster EE
+// fits more of them in a blank than the IOP can pay back.
+void ps2xEeConsoleSpeedFor(uint64_t microseconds)
+{
+    g_consoleSpeedRequest = std::max(g_consoleSpeedRequest, microsecondsToEeCycles(microseconds) * kEeSpeed);
+}
+
+// Sixty blanks a second for the next `microseconds`, whatever PS2X_VBLANK_HZ says: for the parts of a game that count
+// blanks (its movie player shows a picture every second one) or do something at each (asking for the memory card).
+void ps2xConsoleBlanksFor(uint64_t microseconds)
+{
+    if (ps2xVblankHz() != 60u)
+        g_consoleBlanksRequest = std::max(g_consoleBlanksRequest, microsecondsToEeCycles(microseconds) * kEeSpeed);
+}
+
+// The time in the console's fields, 60 a second, in 1/2^32; and the blanks to wait, at today's rate, for that many.
+uint64_t ps2xFieldsQ32() noexcept { return g_fieldsQ32; }
+uint64_t ps2xBlanksForFieldsQ32(uint64_t fieldsQ32) noexcept
+{
+    const uint64_t step = (60ull << 32u) / g_blankHz;
+    return (fieldsQ32 + step - 1u) / step;
 }
 
 EeScheduler::EeScheduler(PS2Runtime &runtime)
@@ -323,7 +388,8 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_eeCycle = 0u;
     m_idleCycles = 0u;
     m_accountedCycle = 0u;
-    m_sliceEndCycle = kDefaultTimeSliceCycles;
+    g_consoleSpeedUntil = g_consoleSpeedRequest = g_accountedWork = 0u;
+    m_sliceEndCycle = kTimeSliceCycles;
     invalidateFastLimit();
     m_stopRequested.store(false, std::memory_order_release);
     invalidateFastLimit();
@@ -360,8 +426,10 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     main.status = EeThreadStatus::Ready;
     m_threads.emplace(main.id, std::move(main));
     m_readyQueues[0].push_back(kMainThreadId);
-    scheduleEvent(m_eeCycle + kVBlankPeriodCycles,
-                  std::chrono::steady_clock::now() + kVBlankPeriod,
+    g_fieldsQ32 = g_consoleBlanksRequest = g_consoleBlanksUntil = 0u;
+    setBlankRate(ps2xVblankHz());
+    scheduleEvent(m_eeCycle + blankPeriodCycles(),
+                  std::chrono::steady_clock::now() + blankPeriod(),
                   EeEvent{EeEventType::VBlankStart, 0, 0});
     publishSnapshot();
 }
@@ -648,13 +716,14 @@ uint64_t EeScheduler::accountBatchFromEnvironment() noexcept
     const char *env = std::getenv("PS2X_EE_ACCOUNT_BATCH");
     // 1024 cycles (3.5 us of guest time) is still below what the timers (2048) and the IOP (4096) work in.
     const unsigned long value = env ? std::strtoul(env, nullptr, 10) : 1024ul;
-    return static_cast<uint64_t>(value ? value : 1ul);
+    return static_cast<uint64_t>(value ? value : 1ul) * kEeSpeed;
 }
 
 void EeScheduler::accountCycles(uint32_t cycles) noexcept
 {
-    m_idleCycles += cycles != 0u ? cycles : 1u;
-    accountCharged(cycles != 0u ? cycles : 1u);
+    const uint64_t charged = (cycles != 0u ? cycles : 1u) * kEeSpeed; // the caller counts the console's cycles
+    m_idleCycles += charged;
+    accountCharged(charged);
 }
 
 void EeScheduler::accountCharged(uint64_t charged) noexcept
@@ -665,8 +734,21 @@ void EeScheduler::accountCharged(uint64_t charged) noexcept
     m_eeCycle += charged;
     if (__builtin_expect(m_eeCycle - m_accountedCycle < m_accountBatchCycles, 1))
         return;
-    const uint64_t elapsed = m_eeCycle - m_accountedCycle;
-    m_accountedCycle = m_eeCycle;
+    if (g_consoleSpeedRequest != 0u)
+    {
+        g_consoleSpeedUntil = std::max(g_consoleSpeedUntil, m_eeCycle + g_consoleSpeedRequest);
+        g_consoleSpeedRequest = 0u;
+    }
+    const uint64_t work = workCycles() - g_accountedWork;
+    g_accountedWork += work;
+    if (m_eeCycle < g_consoleSpeedUntil)
+    {
+        const uint64_t slower = work * (kEeSpeed - 1u);
+        m_idleCycles += slower;
+        m_eeCycle += slower;
+    }
+    const uint64_t elapsed = (m_eeCycle - m_accountedCycle) / kEeSpeed;
+    m_accountedCycle += elapsed * kEeSpeed;
     m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(elapsed);
     m_runtime.advanceIopEeCycles(elapsed);
     if (m_pendingEeTimerInterrupts != 0u || g_ps2xDmacCompletionQueued.load(std::memory_order_acquire))
@@ -1786,18 +1868,30 @@ void EeScheduler::bindMainContextForSyscall(R5900Context &ctx, uint8_t *rdram)
 
 EeKernelSnapshot EeScheduler::snapshot() const
 {
-    std::lock_guard lock(m_snapshotMutex);
-    return m_snapshot;
+    EeKernelSnapshot copy;
+    {
+        std::lock_guard lock(m_snapshotMutex);
+        copy = m_snapshot;
+    }
+    const auto byId = [](const auto &left, const auto &right) { return left.id < right.id; };
+    std::sort(copy.threads.begin(), copy.threads.end(), byId);
+    std::sort(copy.semaphores.begin(), copy.semaphores.end(), byId);
+    std::sort(copy.eventFlags.begin(), copy.eventFlags.end(), byId);
+    return copy;
 }
 
+// Runs at every block and wake of the game, for readers that come a few times a second at most: it refills the same
+// vectors, and putting them in order is left to snapshot().
 void EeScheduler::publishSnapshot()
 {
-    EeKernelSnapshot next{};
+    std::lock_guard lock(m_snapshotMutex);
+    EeKernelSnapshot &next = m_snapshot;
     next.sequence = ++m_snapshotSequence;
-    next.eeCycle = m_eeCycle;
+    next.eeCycle = m_eeCycle / kEeSpeed;
     next.sliceEndCycle = m_sliceEndCycle;
     next.nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
     next.runningThreadId = m_currentThreadId;
+    next.threads.clear();
     next.threads.reserve(m_threads.size());
     for (const auto &[id, item] : m_threads)
     {
@@ -1826,8 +1920,7 @@ void EeScheduler::publishSnapshot()
         snapshot.invocationDepth = static_cast<uint32_t>(item.invocations.size());
         next.threads.push_back(snapshot);
     }
-    std::sort(next.threads.begin(), next.threads.end(), [](const auto &left, const auto &right)
-              { return left.id < right.id; });
+    next.semaphores.clear();
     next.semaphores.reserve(m_semaphores.size());
     for (const auto &[id, item] : m_semaphores)
     {
@@ -1836,8 +1929,7 @@ void EeScheduler::publishSnapshot()
                                                       item.maxCount,
                                                       static_cast<uint32_t>(item.waiters.size())});
     }
-    std::sort(next.semaphores.begin(), next.semaphores.end(), [](const auto &left, const auto &right)
-              { return left.id < right.id; });
+    next.eventFlags.clear();
     next.eventFlags.reserve(m_eventFlags.size());
     for (const auto &[id, item] : m_eventFlags)
     {
@@ -1846,12 +1938,6 @@ void EeScheduler::publishSnapshot()
                                                       item.initBits,
                                                       item.attr,
                                                       static_cast<uint32_t>(item.waiters.size())});
-    }
-    std::sort(next.eventFlags.begin(), next.eventFlags.end(), [](const auto &left, const auto &right)
-              { return left.id < right.id; });
-    {
-        std::lock_guard lock(m_snapshotMutex);
-        m_snapshot = std::move(next);
     }
 }
 
@@ -2058,9 +2144,21 @@ void EeScheduler::processPendingEvents()
     // to write an I/O register afterwards: a game that waits for its handler in a loop that writes none (Black's
     // frame flush does) sat there until an unrelated interrupt came, usually the end of the vertical blank ~2 ms
     // later, sometimes not before the next blank, which cost a whole frame.
-    const bool dmacQueued = g_ps2xDmacCompletionQueued.exchange(false, std::memory_order_acq_rel);
+    const bool dmacQueued = g_ps2xDmacCompletionQueued.load(std::memory_order_acquire) &&
+                            g_ps2xDmacCompletionQueued.exchange(false, std::memory_order_acq_rel);
     if (m_runtime.memory().pollDmaRegisters() != 0 || dmacQueued)
         m_runtime.drainCompletedDmacHandlers(m_rdram);
+    // Nearly every pass finds nothing to do (two passes per dispatch, a few events per blank), and then the rest of this
+    // function would take both locks only to store what is already there. Whatever gives it work shows here: an event or a
+    // stop from any thread sets m_checkpointPending, and the next deadline, which every change of the list recomputes, is
+    // still ahead. The fast limit stays: it never goes past that deadline.
+    const uint64_t nextDeadline = m_nextDeadlineCycle.load(std::memory_order_acquire);
+    if (!m_checkpointPending.load(std::memory_order_acquire) && m_pendingEeTimerInterrupts == 0u && !m_rescheduleRequested &&
+        (nextDeadline == 0u || m_eeCycle < nextDeadline) && !m_paused.load(std::memory_order_acquire) &&
+        !m_stopRequested.load(std::memory_order_acquire))
+    {
+        return;
+    }
     processDueDeadlines();
     const uint32_t timerInterrupts = m_pendingEeTimerInterrupts;
     m_pendingEeTimerInterrupts = 0u;
@@ -2199,6 +2297,22 @@ void EeScheduler::processDueDeadlines()
                 // made up: otherwise the blanks that follow arrive back to back and the game runs visibly too fast
                 // after every slow stretch. PS2X_VBLANK_CATCHUP=1 restores the old behaviour.
                 static const bool catchUp = std::getenv("PS2X_VBLANK_CATCHUP") != nullptr;
+                g_fieldsQ32 += g_blankFieldsQ32; // the blank that ends here
+                if (g_consoleBlanksRequest != 0u)
+                    g_consoleBlanksUntil = std::max(g_consoleBlanksUntil, m_eeCycle + g_consoleBlanksRequest);
+                g_consoleBlanksRequest = 0u;
+                setBlankRate(m_eeCycle < g_consoleBlanksUntil ? 60u : ps2xVblankHz());
+                // More frames than the GPU can draw would pile up in the queues between here and there, and every so
+                // often the game would stand still until they were drawn. With the picture this far behind, the blank
+                // waits instead, and the game makes the frames that fit.
+                if (g_blankHz > 60u)
+                {
+                    const auto giveUp = std::chrono::steady_clock::now() + kLongestPictureWait;
+                    while (ps2xPictureBehindNs() > kPictureBehindNs && std::chrono::steady_clock::now() < giveUp &&
+                           !m_stopRequested.load(std::memory_order_acquire))
+                        std::this_thread::sleep_for(std::chrono::microseconds(500));
+                }
+                uint64_t longer = 0u; // microseconds
                 auto nextHostDeadline = nextBlankAfter(scheduled.hostDeadline);
                 if (!catchUp)
                 {
@@ -2211,16 +2325,24 @@ void EeScheduler::processDueDeadlines()
                         {
                         }
                     }
-                    if (nextHostDeadline < hostNow + kVBlankPeriod / 2)
+                    if (nextHostDeadline < hostNow + blankPeriod() / 2)
                     {
                         const auto dropped = hostNow - scheduled.hostDeadline;
-                        nextHostDeadline = hostNow + kVBlankPeriod;
+                        nextHostDeadline = hostNow + blankPeriod();
                         g_ps2xVblankRebased.fetch_add(1u, std::memory_order_relaxed);
-                        if (kIopKeepsRealTime)
+                        // With more blanks than the console's, half a period is little (3 ms at 165) and a PC may not
+                        // keep up at all. The next blank is then worth the time that went by, for the game, which
+                        // measures its frames, and for the sound: frames are lost, not speed.
+                        if (g_blankHz > 60u)
+                        {
+                            longer = std::min<uint64_t>(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(dropped).count()), kMaxLongerBlankMicroseconds);
+                            g_blankFieldsQ32 += ((longer * 60u) << 32u) / 1000000u;
+                        }
+                        else if (kIopKeepsRealTime)
                             m_runtime.advanceIopEeCycles(microsecondsToEeCycles(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::min<std::chrono::steady_clock::duration>(dropped, kMaxIopCredit)).count())));
                     }
                 }
-                scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
+                scheduleEvent(scheduled.deadlineCycle + blankPeriodCycles() + microsecondsToEeCycles(longer) * kEeSpeed,
                               nextHostDeadline,
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }
@@ -2409,7 +2531,7 @@ void EeScheduler::waitForEvent()
         const auto timerHostDeadline = std::chrono::steady_clock::now() + eeCyclesToHostDuration(timerCycles);
         if (timerHostDeadline < hostDeadline)
         {
-            deadlineCycle = m_eeCycle + timerCycles;
+            deadlineCycle = m_eeCycle + timerCycles * kEeSpeed;
             hostDeadline = timerHostDeadline;
         }
     }
@@ -2439,12 +2561,9 @@ void EeScheduler::waitForEvent()
         const std::chrono::duration<double> waited = std::chrono::steady_clock::now() - begin, whole = hostDeadline - begin;
         elapsed = static_cast<uint64_t>(double(remaining) * std::min(1.0, waited / whole));
     }
-    while (elapsed > 0u)
-    {
-        const uint32_t step = static_cast<uint32_t>(std::min<uint64_t>(elapsed, std::numeric_limits<uint32_t>::max()));
-        accountCycles(step);
-        elapsed -= step;
-    }
+    m_idleCycles += elapsed;
+    if (elapsed > 0u)
+        accountCharged(elapsed);
     if (!slice || m_eeCycle >= deadlineCycle)
     {
         m_checkpointPending.store(true, std::memory_order_release);
@@ -2500,7 +2619,7 @@ bool EeScheduler::hasReadyAtOrAbovePriority(int priority) const
 
 void EeScheduler::renewTimeSlice()
 {
-    m_sliceEndCycle = m_eeCycle + kDefaultTimeSliceCycles;
+    m_sliceEndCycle = m_eeCycle + kTimeSliceCycles;
     invalidateFastLimit();
     m_timeSliceExpired = false;
 }

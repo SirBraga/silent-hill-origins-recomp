@@ -35,6 +35,8 @@ namespace launcher
     constexpr const char *kVersion = "2.0";  // of the release this launcher ships in
     constexpr int kMaxInternalScale = 6; // 6 x 448 lines covers a 4K screen (2160)
 
+    constexpr int kMonitorRate = 0;      // Settings::tickRate: as many frames as the monitor shows
+
     struct Settings
     {
         std::string iso;                  // the game's disc image (.iso)
@@ -42,7 +44,7 @@ namespace launcher
         int customW = 1920, customH = 1080;
         bool fullscreen = false;
         bool widescreen = true;
-        int tickRate = 60;                // frames per second: 30 (the console's) or 60
+        int tickRate = 60;                // frames per second: 30 (the console's), 60, 120 or kMonitorRate
         int internalScale = 4;            // 1..kMaxInternalScale times the PS2 resolution
         Language uiLanguage = Language::Portuguese; // the launcher's own texts
         std::string language = "pt";      // the game: pt (Brazilian Portuguese, the overlay) or en, fr, de, it, es
@@ -55,6 +57,10 @@ namespace launcher
         float ao = 0.6f;                  // its strength, 0.05..1
         bool softOn = false;              // soft shadow edges (the flashlight's shadow mask, filtered)
         float soft = 0.6f;                // how soft, 0.05..1
+        bool bloomOn = false;             // glow around bright lights and flames
+        float bloom = 0.5f;               // its strength, 0.05..1
+        bool grainOn = false;             // less film grain than the game draws
+        float grain = 0.3f;               // how much of it is left, 0..0.95
         int inputDevice = 0;              // 0 = keyboard and mouse, 1 = gamepad
         int mouseSens = 50;               // 1..100
         bool showFps = false;
@@ -83,6 +89,7 @@ namespace launcher
         bool runnerExists() const;
         std::vector<std::pair<std::string, std::string>> buildEnv() const;
         std::string overlayPath() const;
+        int framesPerSecond() const;         // tickRate, with the monitor's rate looked up
         bool launch();
         void stop();
         bool running();

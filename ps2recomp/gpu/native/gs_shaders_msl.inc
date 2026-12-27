@@ -170,7 +170,7 @@ struct PresentUniforms
 
 struct AoUniforms
 {
-    float radius;   // pixels of the (enlarged) Z buffer
+    float radius;   // pixels of the reduced Z buffer (aoDepthFragment)
     float strength; // 0..1
     float factor;   // Z buffer pixels per pixel drawn: the occlusion is worked out at the game's own resolution
     float zLimit;   // Z at or above this is not geometry (beyond the Z buffer's format)
@@ -190,17 +190,27 @@ struct AoUniforms
 fragment float4 softMaskFragment(QuadOut in [[stage_in]], texture2d<float> mask [[texture(0)]], depth2d<float> depth [[texture(1)]], constant float4 &u [[buffer(1)]])
 {
     const int2 p = int2(in.position.xy), last = int2(mask.get_width(), mask.get_height()) - 1;
-    const float a0 = mask.read(uint2(p)).a;
-    const float z0 = depth.read(uint2(p)) * 16777216.0;
-    float sum = a0, weight = 1.0;
+    const float a0 = mask.read(uint2(p)).r; // copyAlphaFragment
+    int2 at[6];
+    float values[6];
+    bool even = true;
     for (int i = 0; i < 6; ++i)
     {
         const float ring = (i & 1) != 0 ? 0.55 : 1.0; // alternating radii: two rings' worth of coverage from six taps
         const float a = float(i) * 1.0471976;
-        const int2 q = clamp(p + int2(round(float2(cos(a), sin(a)) * u.x * ring)), int2(0), last);
-        const float z = depth.read(uint2(q)) * 16777216.0;
+        at[i] = clamp(p + int2(round(float2(cos(a), sin(a)) * u.x * ring)), int2(0), last);
+        values[i] = mask.read(uint2(at[i])).r;
+        even = even && values[i] == a0;
+    }
+    if (even)
+        discard_fragment(); // most of the picture: the average of equal values is the value already there
+    const float z0 = depth.read(uint2(p)) * 16777216.0;
+    float sum = a0, weight = 1.0;
+    for (int i = 0; i < 6; ++i)
+    {
+        const float z = depth.read(uint2(at[i])) * 16777216.0;
         const float w = 1.0 / (1.0 + abs(z - z0) / max(z0, 1.0) * 400.0);
-        sum += mask.read(uint2(q)).a * w;
+        sum += values[i] * w;
         weight += w;
     }
     return float4(0.0, 0.0, 0.0, mix(a0, sum / weight, u.y));
@@ -280,14 +290,19 @@ fragment float4 aoSmoothFragment(QuadOut in [[stage_in]], texture2d<float> curre
     return aoEncodeZ(before + (now - before) * u.x);
 }
 
+// A depth as a fraction of what the Z buffer's format holds, in 24 bits: each occlusion sample carries the Z it was worked
+// out at in its colour channels, which the upsample compares with its own instead of reading the Z buffer four more times.
+float3 aoPackZ(float q) { const uint v = uint(saturate(q) * 16777215.0); return float3(float(v & 255u), float((v >> 8) & 255u), float(v >> 16)) / 255.0; }
+
 fragment float4 aoFragment(QuadOut in [[stage_in]], depth2d<float> depth [[texture(0)]], texture2d<float> nearest [[texture(1)]], constant AoUniforms &u [[buffer(1)]])
 {
     const int f = int(u.factor);
     const int2 last = int2(depth.get_width(), depth.get_height()) - 1;
-    const int2 p = min(int2(in.position.xy) * f + f / 2, last);
+    const int2 p = int2(in.position.xy), full = p * f + f / 2;
     const float zc = depth.read(uint2(p)) * 16777216.0;
+    const float3 packed = aoPackZ(zc / u.zLimit);
     if (zc < 4.0 || zc >= u.zLimit)
-        return float4(0.0, 0.0, 0.0, 1.0); // nothing drawn (sky, cleared) or masked off
+        return float4(packed, 1.0); // nothing drawn (sky, cleared) or masked off
     // Distance against the nearest thing in the frame (with perspective Z ~ 1/w, zc / zNear ~ wNear / w): the radius
     // shrinks with distance as objects do, and the occlusion fades out far away (where the fog is in Silent Hill),
     // instead of blotches of the near objects' size over small distant ones.
@@ -295,10 +310,10 @@ fragment float4 aoFragment(QuadOut in [[stage_in]], depth2d<float> depth [[textu
     const float q = zc / zNear;
     const float fade = smoothstep(0.12, 0.35, q);
     if (fade <= 0.0)
-        return float4(0.0, 0.0, 0.0, 1.0);
+        return float4(packed, 1.0);
     const float radius = u.radius * clamp(q, 0.2, 1.0);
     const float minRel = max(0.002, 1.5 / zc), maxRel = 0.15;
-    const float spin = fract(52.9829189 * fract(0.06711056 * float(p.x) + 0.00583715 * float(p.y))) * 6.2831853;
+    const float spin = fract(52.9829189 * fract(0.06711056 * float(full.x) + 0.00583715 * float(full.y))) * 6.2831853;
     float occlusion = 0.0, weight = 0.0;
     for (int i = 0; i < 12; ++i)
     {
@@ -317,31 +332,26 @@ fragment float4 aoFragment(QuadOut in [[stage_in]], depth2d<float> depth [[textu
     // left there made a speckled occlusion that shimmered as the camera moved.
     const float confidence = smoothstep(7.0, 11.0, weight);
     const float ao = weight > 0.0 ? 1.0 - u.strength * fade * confidence * occlusion / weight : 1.0;
-    return float4(0.0, 0.0, 0.0, saturate(ao));
+    return float4(packed, saturate(ao));
 }
 
 // The occlusion worked out at the game's resolution, filtered up into the alpha of the full-size scene copy: of the four
 // nearest low-resolution samples, each counts by its bilinear weight and by how close its depth is to this pixel's,
-// so occlusion does not spill across outlines (a joint bilateral upsample).
-fragment float4 aoUpsampleFragment(QuadOut in [[stage_in]], texture2d<float> ao [[texture(0)]], depth2d<float> depth [[texture(1)]], constant float4 &u [[buffer(1)]])
+// so occlusion does not spill across outlines (a joint bilateral upsample). Four equal samples need no weighing.
+// u.x: pixels of this target per sample; u.y: the Z limit the samples' depths are fractions of (aoPackZ).
+fragment float4 aoUpsampleFragment(QuadOut in [[stage_in]], texture2d<float> ao [[texture(0)]], depth2d<float> depth [[texture(1)]], sampler smp [[sampler(0)]], constant float4 &u [[buffer(1)]])
 {
-    const int f = int(u.x);
-    const int2 lastAo = int2(ao.get_width(), ao.get_height()) - 1, lastZ = int2(depth.get_width(), depth.get_height()) - 1;
+    const float2 base = in.position.xy / u.x - 0.5, i0 = floor(base), fr = base - i0;
+    const float2 uv = (i0 + 1.0) / float2(ao.get_width(), ao.get_height()); // the corner the four samples share
+    const float4 v = ao.gather(smp, uv, int2(0), component::w);
+    if (v.x == v.y && v.x == v.z && v.x == v.w)
+        return float4(0.0, 0.0, 0.0, v.x);
     const float z = depth.read(uint2(in.position.xy)) * 16777216.0;
-    const float2 base = in.position.xy / float(f) - 0.5;
-    const int2 i0 = int2(floor(base));
-    const float2 fr = base - float2(i0);
-    float sum = 0.0, weight = 0.0;
-    for (int k = 0; k < 4; ++k)
-    {
-        const int2 i = clamp(i0 + int2(k & 1, k >> 1), int2(0), lastAo);
-        const float zs = depth.read(uint2(min(i * f + f / 2, lastZ))) * 16777216.0;
-        const float bil = ((k & 1) != 0 ? fr.x : 1.0 - fr.x) * ((k >> 1) != 0 ? fr.y : 1.0 - fr.y);
-        const float w = bil / (1e-3 + abs(zs - z) / max(z, 1.0) * 50.0) + 1e-6;
-        sum += ao.read(uint2(i)).a * w;
-        weight += w;
-    }
-    return float4(0.0, 0.0, 0.0, sum / weight);
+    const float4 zs = (round(ao.gather(smp, uv, int2(0), component::x) * 255.0) + round(ao.gather(smp, uv, int2(0), component::y) * 255.0) * 256.0 +
+                       round(ao.gather(smp, uv, int2(0), component::z) * 255.0) * 65536.0) * (u.y / 16777215.0);
+    const float4 bil = float4((1.0 - fr.x) * fr.y, fr.x * fr.y, fr.x * (1.0 - fr.y), (1.0 - fr.x) * (1.0 - fr.y)); // the order of a gather
+    const float4 w = bil / (1e-3 + abs(zs - z) / max(z, 1.0) * 50.0) + 1e-6;
+    return float4(0.0, 0.0, 0.0, dot(v, w) / dot(w, float4(1.0)));
 }
 
 // Post-processing reads without derivatives (level 0): they are often made in control flow that only some pixels of a
@@ -402,6 +412,51 @@ float3 presentPicture(texture2d<float> tex, sampler smp, float2 uv, constant Pre
     return sum / float(n.x * n.y);
 }
 
+struct BloomUniforms { float4 a, b; };
+// Bloom: the glow of the brightest parts of the 3D picture (flames, lamps), as a chain of halved sizes added up again and
+// drawn over the finished picture. a: target pixel to texture coordinates, strength, step; b.xy: origin (step 3).
+fragment float4 bloomFragment(QuadOut in [[stage_in]], texture2d<float> tex [[texture(0)]], texture2d<float> second [[texture(1)]], sampler smp [[sampler(0)]], constant BloomUniforms &u [[buffer(1)]])
+{
+    const float2 texel = 1.0 / float2(tex.get_width(), tex.get_height());
+    const int mode = int(u.a.w);
+    if (mode == 0)
+    {
+        // Bright parts: what is in the 3D picture and still shown (text and menus drawn later do not glow, a fade dims it).
+        float3 sum = float3(0.0);
+        const float2 at = in.position.xy * u.a.xy;
+        for (int y = 0; y < 4; ++y)
+            for (int x = 0; x < 4; ++x)
+            {
+                const float2 uv = at + (float2(x, y) - 1.5) * 0.25 * u.a.xy;
+                float3 c = sampleL0(second, smp, uv).rgb;
+                if (max(c.r, max(c.g, c.b)) <= 0.3)
+                    continue; // too dark in the one picture: too dark in both
+                c = min(c, sampleL0(tex, smp, uv).rgb);
+                sum += c * smoothstep(0.3, 0.75, max(c.r, max(c.g, c.b)));
+            }
+        return float4(sum / 16.0, 1.0);
+    }
+    else if (mode == 1)
+    {
+        // Half the size: four filtered samples around the centre.
+        const float2 uv = in.position.xy * u.a.xy;
+        return float4((sampleL0(tex, smp, uv + float2(-1.0, -1.0) * texel).rgb + sampleL0(tex, smp, uv + float2(1.0, -1.0) * texel).rgb +
+                         sampleL0(tex, smp, uv + float2(-1.0, 1.0) * texel).rgb + sampleL0(tex, smp, uv + float2(1.0, 1.0) * texel).rgb) * 0.25, 1.0);
+    }
+    else if (mode == 3)
+        return float4(sampleL0(tex, smp, u.b.xy + in.position.xy * u.a.xy).rgb * u.a.z * 2.5, 1.0); // onto the picture
+    else
+    {
+        // The wider glow (TEX) spread with a tent and mixed with this size's own (PALETTE).
+        const float2 uv = in.position.xy * u.a.xy;
+        float3 sum = sampleL0(tex, smp, uv).rgb * 4.0;
+        sum += (sampleL0(tex, smp, uv + float2(-texel.x, 0.0)).rgb + sampleL0(tex, smp, uv + float2(texel.x, 0.0)).rgb + sampleL0(tex, smp, uv + float2(0.0, -texel.y)).rgb + sampleL0(tex, smp, uv + float2(0.0, texel.y)).rgb) * 2.0;
+        sum += sampleL0(tex, smp, uv - texel).rgb + sampleL0(tex, smp, uv + texel).rgb + sampleL0(tex, smp, uv + float2(texel.x, -texel.y)).rgb + sampleL0(tex, smp, uv + float2(-texel.x, texel.y)).rgb;
+        sum /= 16.0;
+        return float4(mix(sampleL0(second, smp, uv).rgb, sum, u.a.z), 1.0);
+    }
+}
+
 fragment float4 presentFragment(QuadOut in [[stage_in]], texture2d<float> tex [[texture(0)]], texture2d<float> scene [[texture(1)]], sampler smp [[sampler(0)]], constant PresentUniforms &u [[buffer(1)]])
 {
     const float2 uv = float2(u.originX, u.originY) + in.position.xy * float2(u.scaleX, u.scaleY);
@@ -409,10 +464,14 @@ fragment float4 presentFragment(QuadOut in [[stage_in]], texture2d<float> tex [[
     if (u.fxaa == 0.0 && u.sharpen == 0.0 && u.useAo == 0.0)
         return presentAdjust(c, u);
     const float2 texel = 1.0 / float2(tex.get_width(), tex.get_height());
-    const float3 cN = sampleL0(tex, smp, uv + float2(0.0, -texel.y)).rgb;
-    const float3 cS = sampleL0(tex, smp, uv + float2(0.0, texel.y)).rgb;
-    const float3 cW = sampleL0(tex, smp, uv + float2(-texel.x, 0.0)).rgb;
-    const float3 cE = sampleL0(tex, smp, uv + float2(texel.x, 0.0)).rgb;
+    float3 cN = float3(0.0), cS = cN, cW = cN, cE = cN;
+    if (u.fxaa != 0.0 || u.useScene == 0.0)
+    {
+        cN = sampleL0(tex, smp, uv + float2(0.0, -texel.y)).rgb;
+        cS = sampleL0(tex, smp, uv + float2(0.0, texel.y)).rgb;
+        cW = sampleL0(tex, smp, uv + float2(-texel.x, 0.0)).rgb;
+        cE = sampleL0(tex, smp, uv + float2(texel.x, 0.0)).rgb;
+    }
     const float3 original = c;
     if (u.useScene != 0.0 && (u.sharpen != 0.0 || u.useAo != 0.0))
     {
@@ -505,9 +564,11 @@ float2 smaaEdges(texture2d<float> color, sampler smp, float2 uv, float2 px)
 fragment float4 smaaEdgeFragment(QuadOut in [[stage_in]], texture2d<float> color [[texture(0)]], texture2d<float> scene [[texture(1)]], sampler smp [[sampler(0)]], constant SmaaUniforms &u [[buffer(1)]])
 {
     const float2 uv = in.position.xy * u.metrics.xy, px = u.metrics.xy;
-    float2 edges = smaaEdges(color, smp, uv, px);
-    if (u.flags.x != 0.0 && edges.x + edges.y != 0.0)
-        edges *= smaaEdges(scene, smp, uv, px);
+    float2 edges = u.flags.x != 0.0 ? smaaEdges(scene, smp, uv, px) : float2(1.0); // the picture without the grain first: far fewer edges
+    if (edges.x + edges.y != 0.0)
+        edges *= smaaEdges(color, smp, uv, px);
+    if (edges.x + edges.y == 0.0)
+        discard_fragment(); // the cleared picture and depth stay, and the next pass skips the pixel
     return float4(edges, 0.0, 0.0);
 }
 
@@ -641,6 +702,9 @@ fragment float4 smaaWeightFragment(QuadOut in [[stage_in]], texture2d<float> edg
 fragment float4 smaaBlendFragment(QuadOut in [[stage_in]], texture2d<float> color [[texture(0)]], texture2d<float> blend [[texture(1)]], sampler smp [[sampler(0)]], constant SmaaUniforms &u [[buffer(1)]])
 {
     const float2 px = u.metrics.xy, uv = in.position.xy * px;
+    // Between this pixel and those to its right and below: zero only when none of the weights read next is set.
+    if (all(sampleL0(blend, smp, uv + 0.5 * px) == 0.0))
+        return sampleL0(color, smp, uv);
     float4 a;
     a.x = sampleL0(blend, smp, uv + float2(px.x, 0.0)).a; // right
     a.y = sampleL0(blend, smp, uv + float2(0.0, px.y)).g; // bottom
@@ -659,6 +723,21 @@ struct DepthOut
 {
     float depth [[depth(any)]];
 };
+
+// A target copied by drawing it.
+fragment float4 copyFragment(QuadOut in [[stage_in]], texture2d<float> source [[texture(0)]]) { return source.read(uint2(in.position.xy)); }
+// Its alpha alone, into a one-channel texture.
+fragment float4 copyAlphaFragment(QuadOut in [[stage_in]], texture2d<float> source [[texture(0)]]) { return source.read(uint2(in.position.xy)).aaaa; }
+
+// The Z buffer at the resolution the occlusion is worked out at: the pixel in the middle of each block of u.x by u.x. The
+// passes that search it (aoReduceDepthFragment, aoFragment) read a small texture instead of scattered pixels of a large one.
+fragment DepthOut aoDepthFragment(QuadOut in [[stage_in]], depth2d<float> depth [[texture(0)]], constant float4 &u [[buffer(1)]])
+{
+    const int f = int(u.x);
+    DepthOut out;
+    out.depth = depth.read(uint2(min(int2(in.position.xy) * f + f / 2, int2(depth.get_width(), depth.get_height()) - 1)));
+    return out;
+}
 
 // A depth buffer drawn to as if it were colour, textured with another depth buffer: a depth-to-depth copy.
 fragment DepthOut depthCopyFragment(VertexOut in [[stage_in]], depth2d<float> source [[texture(0)]], sampler smp [[sampler(0)]], constant Uniforms &u [[buffer(1)]])

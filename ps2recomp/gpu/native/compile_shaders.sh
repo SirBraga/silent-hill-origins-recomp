@@ -18,12 +18,16 @@ compile vs_main vert -DSTAGE_VS_MAIN
 compile vs_quad vert -DSTAGE_VS_QUAD
 compile fs_shuffle frag -DSTAGE_FS_SHUFFLE
 compile fs_present frag -DSTAGE_FS_PRESENT
+compile fs_copy frag -DSTAGE_FS_COPY
+compile fs_copy_alpha frag -DSTAGE_FS_COPY_ALPHA
+compile fs_ao_depth frag -DSTAGE_FS_AO_DEPTH
 compile fs_ao frag -DSTAGE_FS_AO
 compile fs_ao_upsample frag -DSTAGE_FS_AO_UPSAMPLE
 compile fs_soft_mask frag -DSTAGE_FS_SOFT_MASK
 compile fs_ao_reduce_depth frag -DSTAGE_FS_AO_REDUCE_DEPTH
 compile fs_ao_reduce frag -DSTAGE_FS_AO_REDUCE
 compile fs_ao_median frag -DSTAGE_FS_AO_MEDIAN
+compile fs_bloom frag -DSTAGE_FS_BLOOM
 compile fs_ao_smooth frag -DSTAGE_FS_AO_SMOOTH
 compile fs_smaa_edge frag -DSTAGE_FS_SMAA_EDGE
 compile fs_smaa_weight frag -DSTAGE_FS_SMAA_WEIGHT

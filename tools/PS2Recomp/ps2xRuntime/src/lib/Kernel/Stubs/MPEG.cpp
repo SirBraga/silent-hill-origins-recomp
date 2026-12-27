@@ -3,6 +3,10 @@
 #include "MPEG.h"
 #include "runtime/ee_scheduler.h"
 
+uint64_t ps2xFieldsQ32() noexcept; // EeScheduler.cpp
+uint64_t ps2xBlanksForFieldsQ32(uint64_t fieldsQ32) noexcept;
+void ps2xConsoleBlanksFor(uint64_t microseconds);
+
 #if !defined(PS2X_HAS_FFMPEG)
 #define PS2X_HAS_FFMPEG 1
 #endif
@@ -550,6 +554,9 @@ namespace ps2_stubs
         };
 
         constexpr uint64_t kPictureClockOne = 1ull << 32u;
+        // While a movie plays the blanks come at the console's rate: the game shows a picture every second one, which
+        // is 27.5 a second instead of 30 with 165 blanks.
+        constexpr uint64_t kMovieBlanksMicroseconds = 250000u;
         // NTSC-style fields at ~59.94 Hz to keep MPEG timing yet (29.97 fps).
         constexpr uint64_t kDefaultPictureIntervalQ32 = 2ull * kPictureClockOne;
         constexpr size_t kMpegTimingScanLimit = 4096u;
@@ -2686,6 +2693,7 @@ namespace ps2_stubs
 
     void sceMpegDemuxPss(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        ps2xConsoleBlanksFor(kMovieBlanksMicroseconds);
         const uint32_t mpegAddr = getRegU32(ctx, 4);
         const uint32_t dataAddr = getRegU32(ctx, 5);
         const uint32_t byteCount = getRegU32(ctx, 6);
@@ -2775,6 +2783,7 @@ namespace ps2_stubs
 
     void sceMpegDemuxPssRing(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        ps2xConsoleBlanksFor(kMovieBlanksMicroseconds);
         static std::atomic<uint32_t> s_demuxRingEntryCount{0u};
         const uint32_t entryIdx = s_demuxRingEntryCount.fetch_add(1u, std::memory_order_relaxed);
         if (entryIdx < 4u)
@@ -2946,6 +2955,7 @@ namespace ps2_stubs
 
     void sceMpegGetPicture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        ps2xConsoleBlanksFor(kMovieBlanksMicroseconds);
         const uint32_t mpegAddr = getRegU32(ctx, 4);
         const uint32_t imageAddr = getRegU32(ctx, 5);
         uint32_t width = kStubMovieWidth;
@@ -3074,7 +3084,7 @@ namespace ps2_stubs
             if (!playback.decodedFrames.empty())
             {
                 const uint64_t currentTick = runtime->eeScheduler().currentVSyncTick();
-                const uint64_t currentTickQ32 = currentTick << 32u;
+                const uint64_t currentTickQ32 = ps2xFieldsQ32();
                 const MpegDecodedFrame &nextFrame = playback.decodedFrames.front();
                 const uint64_t frameIntervalQ32 = decodedFrameIntervalQ32(playback, nextFrame);
                 uint64_t presentationTargetQ32 = presentationTickForFrame(playback, nextFrame, currentTickQ32);
@@ -3101,7 +3111,7 @@ namespace ps2_stubs
                 }();
                 if (s_pacing && currentTickQ32 < presentationTargetQ32)
                 {
-                    const uint64_t eligibleTick = (presentationTargetQ32 + kPictureClockOne - 1u) >> 32u;
+                    const uint64_t eligibleTick = currentTick + ps2xBlanksForFieldsQ32(presentationTargetQ32 - currentTickQ32);
                     lock.unlock();
                     runtime->eeScheduler().waitVSync(
                         eligibleTick - 1u,
@@ -3216,6 +3226,7 @@ namespace ps2_stubs
 
     void sceMpegIsEnd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        ps2xConsoleBlanksFor(kMovieBlanksMicroseconds);
         (void)rdram;
         const uint32_t mpegAddr = getRegU32(ctx, 4);
 
@@ -3232,7 +3243,7 @@ namespace ps2_stubs
                            (playback.streamEnded || (playback.decoderFailed && playback.sawInput));
         const uint64_t presentationEnd = playback.presentationEndTickQ32;
         const uint64_t currentTickQ32 = runtime != nullptr
-                                            ? (runtime->eeScheduler().currentVSyncTick() << 32u)
+                                            ? ps2xFieldsQ32()
                                             : std::numeric_limits<uint64_t>::max();
         const bool presentationComplete =
             presentationEnd == std::numeric_limits<uint64_t>::max() ||

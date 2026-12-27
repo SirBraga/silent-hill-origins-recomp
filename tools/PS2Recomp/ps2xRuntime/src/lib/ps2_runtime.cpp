@@ -47,6 +47,8 @@
 #include <unordered_map>
 #include <sstream>
 
+uint64_t ps2xFieldsQ32() noexcept; // EeScheduler.cpp
+
 namespace ps2_stubs
 {
     void resetSifState();
@@ -564,7 +566,7 @@ PS2Runtime::PS2Runtime()
 
     m_eeScheduler = std::make_unique<EeScheduler>(*this);
     PSPadBackend::setGuestClock([this]
-                                { return static_cast<double>(m_eeScheduler->currentVSyncTick()) / 59.94; });
+                                { return static_cast<double>(ps2xFieldsQ32()) / (4294967296.0 * 59.94); });
 
     // Assign rather than memset: R5900Context's constructor zeroes itself and
     // then applies the COP0 reset values, which a memset here would discard.
@@ -3403,8 +3405,9 @@ void PS2Runtime::run()
             }
             windowStep.store("pollHostInput", std::memory_order_release);
             PSPadBackend::pollHostInput();
-            windowStep.store("WaitTime", std::memory_order_release);
-            WaitTime(1.0 / 240.0);
+            // Not raylib's WaitTime(): it spins through the last part of the wait (some 20 % of a core, all the time).
+            windowStep.store("sleep", std::memory_order_release);
+            std::this_thread::sleep_for(ps2x_wait::duration(std::chrono::milliseconds(4)));
             if (WindowShouldClose())
             {
                 RUNTIME_LOG("[run] window close requested, breaking out of loop");

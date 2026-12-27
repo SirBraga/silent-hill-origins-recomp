@@ -2251,6 +2251,9 @@ namespace
             {"Oclusão de ambiente", "Ambient occlusion"},
             {"Sombras suaves", "Soft shadows"},
             {"Suavidade %.2f", "Softness %.2f"},
+            {"Halo das luzes", "Light glow (bloom)"},
+            {"Reduzir granulado", "Reduce film grain"},
+            {"Granulado %.2f", "Grain %.2f"},
             {"Suavizar bordas: desligado", "Edge smoothing: off"},
             {"Suavizar bordas: FXAA", "Edge smoothing: FXAA"},
             {"Suavizar bordas: SMAA", "Edge smoothing: SMAA"},
@@ -2376,6 +2379,10 @@ void PS2DebugPanel::setMenuOpen(PS2Runtime &runtime, bool open)
                 m_menuSoftOn = s > 0.0f;
                 if (m_menuSoftOn) m_menuSoft = s;
             }
+            if (const char *v = std::getenv("PS2X_GS_NATIVE_BLOOM")) m_menuBloomOn = std::atof(v) > 0.0;
+            if (const char *v = std::getenv("PS2X_BLOOM_AMOUNT")) m_menuBloom = std::clamp(float(std::atof(v)), 0.05f, 1.0f);
+            if (const char *v = std::getenv("PS2X_GS_NATIVE_GRAIN")) m_menuGrainOn = std::atof(v) < 1.0;
+            if (const char *v = std::getenv("PS2X_GRAIN_AMOUNT")) m_menuGrain = std::clamp(float(std::atof(v)), 0.0f, 0.95f);
             if (const char *v = std::getenv("PS2X_GS_NATIVE_SCALE")) m_menuScale = std::clamp(std::atoi(v), 1, 6);
             if (const char *v = std::getenv("PS2X_SOFT_SHADOWS_AMOUNT")) m_menuSoft = std::clamp(float(std::atof(v)), 0.05f, 1.0f);
         }
@@ -2516,6 +2523,34 @@ bool PS2DebugPanel::drawMainPage(PS2Runtime &runtime, float scale)
         std::snprintf(v, sizeof v, "%.2f", m_menuSoft);
         writeLauncherVideoKey("soft_shadows", v);
         writeLauncherVideoKey("soft_shadows_on", m_menuSoftOn ? "1" : "0");
+    }
+    bool bloomChanged = ImGui::Checkbox(menuText("Halo das luzes"), &m_menuBloomOn);
+    if (m_menuBloomOn)
+    {
+        ImGui::SetNextItemWidth(-1.0f);
+        bloomChanged |= ImGui::SliderFloat("##bloom", &m_menuBloom, 0.05f, 1.0f, menuText("Intensidade %.2f"));
+    }
+    if (bloomChanged)
+    {
+        runtime.gs().setNativeOption("bloom", m_menuBloomOn ? m_menuBloom : 0.0f);
+        char v[16];
+        std::snprintf(v, sizeof v, "%.2f", m_menuBloom);
+        writeLauncherVideoKey("bloom", v);
+        writeLauncherVideoKey("bloom_on", m_menuBloomOn ? "1" : "0");
+    }
+    bool grainChanged = ImGui::Checkbox(menuText("Reduzir granulado"), &m_menuGrainOn);
+    if (m_menuGrainOn)
+    {
+        ImGui::SetNextItemWidth(-1.0f);
+        grainChanged |= ImGui::SliderFloat("##grain", &m_menuGrain, 0.0f, 0.95f, menuText("Granulado %.2f"));
+    }
+    if (grainChanged)
+    {
+        runtime.gs().setNativeOption("grain", m_menuGrainOn ? m_menuGrain : 1.0f);
+        char v[16];
+        std::snprintf(v, sizeof v, "%.2f", m_menuGrain);
+        writeLauncherVideoKey("grain", v);
+        writeLauncherVideoKey("grain_on", m_menuGrainOn ? "1" : "0");
     }
     static const char *aaModes[] = {menuText("Suavizar bordas: desligado"), menuText("Suavizar bordas: FXAA"), menuText("Suavizar bordas: SMAA")};
     ImGui::SetNextItemWidth(-1.0f);

@@ -154,6 +154,31 @@ void main()
 }
 #endif
 
+#if defined(STAGE_FS_COPY)
+layout(location = 0) out vec4 outColor;
+void main() { outColor = texelFetch(TEX, ivec2(gl_FragCoord.xy), 0); }
+#endif
+
+#if defined(STAGE_FS_COPY_ALPHA)
+layout(location = 0) out vec4 outColor;
+void main() { outColor = texelFetch(TEX, ivec2(gl_FragCoord.xy), 0).aaaa; }
+#endif
+
+#if defined(STAGE_FS_AO_DEPTH)
+// See aoDepthFragment (MSL).
+layout(set = 0, binding = 0, std140) uniform AoDepthBlock { vec4 factor; } ad;
+void main()
+{
+    const int f = int(ad.factor.x);
+    gl_FragDepth = texelFetch(TEX, min(ivec2(gl_FragCoord.xy) * f + f / 2, textureSize(TEX, 0) - 1), 0).r;
+}
+#endif
+
+#if defined(STAGE_FS_AO) || defined(STAGE_FS_AO_UPSAMPLE)
+// See aoPackZ (MSL).
+vec3 aoPackZ(float q) { const uint v = uint(clamp(q, 0.0, 1.0) * 16777215.0); return vec3(float(v & 255u), float((v >> 8) & 255u), float(v >> 16)) / 255.0; }
+#endif
+
 #if defined(STAGE_FS_AO)
 // See aoFragment (MSL).
 layout(set = 0, binding = 0, std140) uniform AoBlock { float radius, strength, factor, zLimit; } ao;
@@ -162,11 +187,12 @@ void main()
 {
     const int f = int(ao.factor);
     const ivec2 last = textureSize(TEX, 0) - 1;
-    const ivec2 p = min(ivec2(gl_FragCoord.xy) * f + f / 2, last);
+    const ivec2 p = ivec2(gl_FragCoord.xy), full = p * f + f / 2;
     const float zc = texelFetch(TEX, p, 0).r * 16777216.0;
+    const vec3 packed = aoPackZ(zc / ao.zLimit);
     if (zc < 4.0 || zc >= ao.zLimit)
     {
-        outColor = vec4(0.0, 0.0, 0.0, 1.0);
+        outColor = vec4(packed, 1.0);
         return;
     }
     const uvec3 nb = uvec3(round(texelFetch(PALETTE, ivec2(0), 0).rgb * 255.0));
@@ -175,12 +201,12 @@ void main()
     const float fade = smoothstep(0.12, 0.35, q);
     if (fade <= 0.0)
     {
-        outColor = vec4(0.0, 0.0, 0.0, 1.0);
+        outColor = vec4(packed, 1.0);
         return;
     }
     const float radius = ao.radius * clamp(q, 0.2, 1.0);
     const float minRel = max(0.002, 1.5 / zc), maxRel = 0.15;
-    const float spin = fract(52.9829189 * fract(0.06711056 * float(p.x) + 0.00583715 * float(p.y))) * 6.2831853;
+    const float spin = fract(52.9829189 * fract(0.06711056 * float(full.x) + 0.00583715 * float(full.y))) * 6.2831853;
     float occlusion = 0.0, weight = 0.0;
     for (int i = 0; i < 12; ++i)
     {
@@ -198,7 +224,7 @@ void main()
     }
     const float confidence = smoothstep(7.0, 11.0, weight);
     const float v = weight > 0.0 ? 1.0 - ao.strength * fade * confidence * occlusion / weight : 1.0;
-    outColor = vec4(0.0, 0.0, 0.0, clamp(v, 0.0, 1.0));
+    outColor = vec4(packed, clamp(v, 0.0, 1.0));
 }
 #endif
 
@@ -275,26 +301,83 @@ void main()
 #endif
 
 #if defined(STAGE_FS_SOFT_MASK)
-// See softMaskFragment (MSL). TEX: the mask (a copy of the target), PALETTE: the Z buffer.
+// See softMaskFragment (MSL). TEX: the mask (a copy of the target's alpha), PALETTE: the Z buffer.
 layout(set = 0, binding = 0, std140) uniform SoftBlock { vec4 u; } sb;
 layout(location = 0) out vec4 outColor;
 void main()
 {
     const ivec2 p = ivec2(gl_FragCoord.xy), last = textureSize(TEX, 0) - 1;
-    const float a0 = texelFetch(TEX, p, 0).a;
-    const float z0 = texelFetch(PALETTE, p, 0).r * 16777216.0;
-    float sum = a0, weight = 1.0;
+    const float a0 = texelFetch(TEX, p, 0).r;
+    ivec2 at[6];
+    float mask[6];
+    bool even = true;
     for (int i = 0; i < 6; ++i)
     {
         const float ring = (i & 1) != 0 ? 0.55 : 1.0; // alternating radii: two rings' worth of coverage from six taps
         const float a = float(i) * 1.0471976;
-        const ivec2 q = clamp(p + ivec2(round(vec2(cos(a), sin(a)) * sb.u.x * ring)), ivec2(0), last);
-        const float z = texelFetch(PALETTE, q, 0).r * 16777216.0;
+        at[i] = clamp(p + ivec2(round(vec2(cos(a), sin(a)) * sb.u.x * ring)), ivec2(0), last);
+        mask[i] = texelFetch(TEX, at[i], 0).r;
+        even = even && mask[i] == a0;
+    }
+    if (even)
+        discard; // most of the picture: the average of equal values is the value already there
+    const float z0 = texelFetch(PALETTE, p, 0).r * 16777216.0;
+    float sum = a0, weight = 1.0;
+    for (int i = 0; i < 6; ++i)
+    {
+        const float z = texelFetch(PALETTE, at[i], 0).r * 16777216.0;
         const float w = 1.0 / (1.0 + abs(z - z0) / max(z0, 1.0) * 400.0);
-        sum += texelFetch(TEX, q, 0).a * w;
+        sum += mask[i] * w;
         weight += w;
     }
     outColor = vec4(0.0, 0.0, 0.0, mix(a0, sum / weight, sb.u.y));
+}
+#endif
+
+#if defined(STAGE_FS_BLOOM)
+// See bloomFragment (MSL). a: target pixel to texture coordinates, strength, step; b.xy: origin (step 3).
+layout(set = 0, binding = 0, std140) uniform BloomBlock { vec4 a, b; } bl;
+layout(location = 0) out vec4 outColor;
+void main()
+{
+    const vec2 texel = 1.0 / vec2(textureSize(TEX, 0));
+    const int mode = int(bl.a.w);
+    if (mode == 0)
+    {
+        // Bright parts: what is in the 3D picture and still shown (text and menus drawn later do not glow, a fade dims it).
+        vec3 sum = vec3(0.0);
+        const vec2 at = gl_FragCoord.xy * bl.a.xy;
+        for (int y = 0; y < 4; ++y)
+            for (int x = 0; x < 4; ++x)
+            {
+                const vec2 uv = at + (vec2(x, y) - 1.5) * 0.25 * bl.a.xy;
+                vec3 c = textureL0(PALETTE, uv).rgb;
+                if (max(c.r, max(c.g, c.b)) <= 0.3)
+                    continue; // too dark in the one picture: too dark in both
+                c = min(c, textureL0(TEX, uv).rgb);
+                sum += c * smoothstep(0.3, 0.75, max(c.r, max(c.g, c.b)));
+            }
+        outColor = vec4(sum / 16.0, 1.0);
+    }
+    else if (mode == 1)
+    {
+        // Half the size: four filtered samples around the centre.
+        const vec2 uv = gl_FragCoord.xy * bl.a.xy;
+        outColor = vec4((textureL0(TEX, uv + vec2(-1.0, -1.0) * texel).rgb + textureL0(TEX, uv + vec2(1.0, -1.0) * texel).rgb +
+                         textureL0(TEX, uv + vec2(-1.0, 1.0) * texel).rgb + textureL0(TEX, uv + vec2(1.0, 1.0) * texel).rgb) * 0.25, 1.0);
+    }
+    else if (mode == 3)
+        outColor = vec4(textureL0(TEX, bl.b.xy + gl_FragCoord.xy * bl.a.xy).rgb * bl.a.z * 2.5, 1.0); // onto the picture
+    else
+    {
+        // The wider glow (TEX) spread with a tent and mixed with this size's own (PALETTE).
+        const vec2 uv = gl_FragCoord.xy * bl.a.xy;
+        vec3 sum = textureL0(TEX, uv).rgb * 4.0;
+        sum += (textureL0(TEX, uv + vec2(-texel.x, 0.0)).rgb + textureL0(TEX, uv + vec2(texel.x, 0.0)).rgb + textureL0(TEX, uv + vec2(0.0, -texel.y)).rgb + textureL0(TEX, uv + vec2(0.0, texel.y)).rgb) * 2.0;
+        sum += textureL0(TEX, uv - texel).rgb + textureL0(TEX, uv + texel).rgb + textureL0(TEX, uv + vec2(texel.x, -texel.y)).rgb + textureL0(TEX, uv + vec2(-texel.x, texel.y)).rgb;
+        sum /= 16.0;
+        outColor = vec4(mix(textureL0(PALETTE, uv).rgb, sum, bl.a.z), 1.0);
+    }
 }
 #endif
 
@@ -304,23 +387,19 @@ layout(set = 0, binding = 0, std140) uniform UpBlock { vec4 inv; } up;
 layout(location = 0) out vec4 outColor;
 void main()
 {
-    const int f = int(up.inv.x);
-    const ivec2 lastAo = textureSize(TEX, 0) - 1, lastZ = textureSize(PALETTE, 0) - 1;
-    const float z = texelFetch(PALETTE, ivec2(gl_FragCoord.xy), 0).r * 16777216.0;
-    const vec2 base = gl_FragCoord.xy / float(f) - 0.5;
-    const ivec2 i0 = ivec2(floor(base));
-    const vec2 fr = base - vec2(i0);
-    float sum = 0.0, weight = 0.0;
-    for (int k = 0; k < 4; ++k)
+    const vec2 base = gl_FragCoord.xy / up.inv.x - 0.5, i0 = floor(base), fr = base - i0;
+    const vec2 uv = (i0 + 1.0) / vec2(textureSize(TEX, 0)); // the corner the four samples share
+    const vec4 ao = textureGather(TEX, uv, 3);
+    if (ao.x == ao.y && ao.x == ao.z && ao.x == ao.w)
     {
-        const ivec2 i = clamp(i0 + ivec2(k & 1, k >> 1), ivec2(0), lastAo);
-        const float zs = texelFetch(PALETTE, min(i * f + f / 2, lastZ), 0).r * 16777216.0;
-        const float bil = ((k & 1) != 0 ? fr.x : 1.0 - fr.x) * ((k >> 1) != 0 ? fr.y : 1.0 - fr.y);
-        const float w = bil / (1e-3 + abs(zs - z) / max(z, 1.0) * 50.0) + 1e-6;
-        sum += texelFetch(TEX, i, 0).a * w;
-        weight += w;
+        outColor = vec4(0.0, 0.0, 0.0, ao.x);
+        return;
     }
-    outColor = vec4(0.0, 0.0, 0.0, sum / weight);
+    const float z = texelFetch(PALETTE, ivec2(gl_FragCoord.xy), 0).r * 16777216.0;
+    const vec4 zs = (RND(textureGather(TEX, uv, 0) * 255.0) + RND(textureGather(TEX, uv, 1) * 255.0) * 256.0 + RND(textureGather(TEX, uv, 2) * 255.0) * 65536.0) * (up.inv.y / 16777215.0);
+    const vec4 bil = vec4((1.0 - fr.x) * fr.y, fr.x * fr.y, fr.x * (1.0 - fr.y), (1.0 - fr.x) * (1.0 - fr.y)); // the order of a gather
+    const vec4 w = bil / (1e-3 + abs(zs - z) / max(z, 1.0) * 50.0) + 1e-6;
+    outColor = vec4(0.0, 0.0, 0.0, dot(ao, w) / dot(w, vec4(1.0)));
 }
 #endif
 
@@ -362,9 +441,11 @@ vec2 smaaEdges(bool scene, vec2 uv, vec2 px)
 void main()
 {
     const vec2 px = sm.metrics.xy, uv = gl_FragCoord.xy * px;
-    vec2 edges = smaaEdges(false, uv, px);
-    if (sm.flags.x != 0.0 && edges.x + edges.y != 0.0)
-        edges *= smaaEdges(true, uv, px);
+    vec2 edges = sm.flags.x != 0.0 ? smaaEdges(true, uv, px) : vec2(1.0); // the picture without the grain first: far fewer edges
+    if (edges.x + edges.y != 0.0)
+        edges *= smaaEdges(false, uv, px);
+    if (edges.x + edges.y == 0.0)
+        discard; // the cleared picture and depth stay, and the next pass skips the pixel
     outColor = vec4(edges, 0.0, 0.0);
 }
 #endif
@@ -490,6 +571,12 @@ void main()
 void main()
 {
     const vec2 px = sm.metrics.xy, uv = gl_FragCoord.xy * px;
+    // Between this pixel and those to its right and below: zero only when none of the weights read next is set.
+    if (textureL0(PALETTE, uv + 0.5 * px) == vec4(0.0))
+    {
+        outColor = textureL0(TEX, uv);
+        return;
+    }
     vec4 a;
     a.x = textureL0(PALETTE, uv + vec2(px.x, 0.0)).a;
     a.y = textureL0(PALETTE, uv + vec2(0.0, px.y)).g;
@@ -573,10 +660,14 @@ void main()
         return;
     }
     const vec2 texel = 1.0 / vec2(textureSize(TEX, 0));
-    const vec3 cN = textureL0(TEX, uv + vec2(0.0, -texel.y)).rgb;
-    const vec3 cS = textureL0(TEX, uv + vec2(0.0, texel.y)).rgb;
-    const vec3 cW = textureL0(TEX, uv + vec2(-texel.x, 0.0)).rgb;
-    const vec3 cE = textureL0(TEX, uv + vec2(texel.x, 0.0)).rgb;
+    vec3 cN = vec3(0.0), cS = cN, cW = cN, cE = cN;
+    if (pu.fxaa != 0.0 || pu.useScene == 0.0)
+    {
+        cN = textureL0(TEX, uv + vec2(0.0, -texel.y)).rgb;
+        cS = textureL0(TEX, uv + vec2(0.0, texel.y)).rgb;
+        cW = textureL0(TEX, uv + vec2(-texel.x, 0.0)).rgb;
+        cE = textureL0(TEX, uv + vec2(texel.x, 0.0)).rgb;
+    }
     const vec3 original = c;
     if (pu.useScene != 0.0 && (pu.sharpen != 0.0 || pu.useAo != 0.0))
     {

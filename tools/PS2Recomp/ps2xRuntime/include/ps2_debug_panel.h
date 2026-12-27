@@ -27,6 +27,8 @@ private:
     bool m_menuAoOn = false;
     float m_menuSoft = 0.6f;
     bool m_menuSoftOn = false;
+    float m_menuBloom = 0.5f, m_menuGrain = 0.3f;
+    bool m_menuBloomOn = false, m_menuGrainOn = false;
     int m_menuScale = 1; // internal resolution for the next start (launcher.ini)
     bool m_menuCheats = false; // the cheats page is shown in place of the main one
     void setMenuOpen(PS2Runtime &runtime, bool open);

@@ -37,14 +37,17 @@ e a resolução de 5× e 6×.
 - **Imagem em alta resolução:** de 1× a 6× a resolução original (6× para telas 4K), em qualquer
   tamanho de janela ou em tela cheia.
 - **Widescreen 16:9** de verdade, sem esticar a imagem.
-- **60 quadros por segundo** (ou 30, como no original).
+- **60 quadros por segundo** (ou 30, como no original), com opção de 120 ou da taxa do monitor. São quadros de verdade:
+  o jogo não acelera. Os vídeos continuam a 30, como foram gravados.
 - **Em português do Brasil:** todos os textos traduzidos, com acentos. Também dá para jogar em inglês
   e nos outros idiomas do disco.
 - **Melhorias gráficas opcionais**, cada uma com liga/desliga e intensidade ajustável:
   - **Nitidez:** realça detalhes e texturas;
   - **Oclusão de ambiente:** sombras nos cantos e onde os objetos se encostam;
   - **Antisserrilhado** (FXAA ou SMAA): bordas lisas;
-  - **Sombras suaves:** tira os degraus da sombra da lanterna.
+  - **Sombras suaves:** tira os degraus da sombra da lanterna;
+  - **Halo das luzes:** brilho em volta do fogo, da lanterna e dos faróis;
+  - **Reduzir granulado:** menos chuvisco na imagem, com cores e texturas mais limpas.
 - **Controle ou teclado e mouse**, com todos os botões configuráveis.
 - **Launcher fácil:** escolha a ISO uma vez e jogue. Configurações de vídeo, idioma e controles ficam
   todas num só lugar.
@@ -53,7 +56,7 @@ e a resolução de 5× e 6×.
   armas que não quebram, velocidade dupla, encher a vida e revelar os mapas.
 - **Mods e pacotes de texturas.**
 
-Nitidez, oclusão de ambiente e sombras suaves vêm **desligadas**. De fábrica, o jogo abre em 4×, 16:9, 60
+Nitidez, oclusão de ambiente, sombras suaves, halo e redução do granulado vêm **desligados**. De fábrica, o jogo abre em 4×, 16:9, 60
 quadros, com FXAA e as sombras um pouco mais claras; tudo isso muda na página **Vídeo**.
 
 ![Página Vídeo do launcher](docs/img/launcher-video.png)

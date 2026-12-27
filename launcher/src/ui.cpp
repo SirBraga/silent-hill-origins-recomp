@@ -443,7 +443,7 @@ namespace ui
             std::snprintf(buf, sizeof buf, "%d × %d", r.w ? r.w : s.customW, r.h ? r.h : s.customH);
             int target = -1;
             if (chip("c0", s.fullscreen ? tr("Tela cheia") : buf)) target = 1;
-            std::snprintf(buf, sizeof buf, "%d fps", s.tickRate);
+            std::snprintf(buf, sizeof buf, "%d fps", app.framesPerSecond());
             if (chip("c1", buf)) target = 1;
             std::snprintf(buf, sizeof buf, tr("Gráficos %d×"), s.internalScale);
             if (chip("c2", buf)) target = 1;
@@ -494,10 +494,11 @@ namespace ui
             separator();
             toggleRow("Widescreen 16:9", "Usa a opção 16:9 do próprio jogo", &s.widescreen);
             separator();
-            rowLabel("Quadros por segundo", "30 é o original; 60 é mais fluido", 160, 34);
-            static const char *hz[] = {"30", "60"};
-            int idx = s.tickRate >= 60 ? 1 : 0;
-            if (segmented("hz", hz, 2, &idx, 160)) s.tickRate = idx ? 60 : 30;
+            rowLabel("Quadros por segundo", "30 é o original; acima de 60 exige mais do PC", 300, 34);
+            static const char *hz[] = {"30", "60", "120", "Monitor"};
+            static constexpr int kRates[] = {30, 60, 120, kMonitorRate};
+            int idx = (int)(std::find(std::begin(kRates), std::end(kRates), s.tickRate) - std::begin(kRates));
+            if (segmented("hz", hz, 4, &idx, 300)) s.tickRate = kRates[idx];
             rowEnd();
             endCard();
 
@@ -533,6 +534,12 @@ namespace ui
             separator();
             toggleRow("Sombras suaves", "Tira o serrilhado da sombra da lanterna", &s.softOn);
             if (s.softOn) sliderRow("Suavidade", nullptr, "soft", &s.soft, 0.05f, 1.0f, "%.2f");
+            separator();
+            toggleRow("Halo das luzes", "Brilho em volta do fogo, da lanterna e dos faróis", &s.bloomOn);
+            if (s.bloomOn) sliderRow("Intensidade do halo", nullptr, "bloom", &s.bloom, 0.05f, 1.0f, "%.2f");
+            separator();
+            toggleRow("Reduzir granulado", "Menos chuvisco na imagem: cores e texturas mais limpas", &s.grainOn);
+            if (s.grainOn) sliderRow("Granulado restante", "0 tira tudo", "grain", &s.grain, 0.0f, 0.95f, "%.2f");
             endCard();
         }
 

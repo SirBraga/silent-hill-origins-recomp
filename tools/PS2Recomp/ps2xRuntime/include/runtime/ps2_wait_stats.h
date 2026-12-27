@@ -24,6 +24,12 @@ extern std::atomic<uint64_t> g_ps2xGsFinishNs;
 // steady_clock time (ns) of the last VIF1 chain the game handed to the worker, and of the last one the worker finished.
 extern std::atomic<uint64_t> g_ps2xVif1KickNs, g_ps2xVif1DoneNs;
 
+// How far the picture is behind the game. The renderer's feed: steady_clock time (ns) its oldest piece still not
+// replayed was queued, 0 when empty. The GPU: age (ns) of its oldest unfinished work, from the renderer (null: unknown).
+extern std::atomic<uint64_t> g_ps2xGsFeedOldestNs;
+extern std::atomic<uint64_t (*)()> g_ps2xGpuOldestWork;
+uint64_t ps2xPictureBehindNs() noexcept;
+
 struct Ps2xWaitTimer
 {
     Ps2xWaitKind kind;

@@ -14,7 +14,7 @@
 
 namespace gpu
 {
-    enum class Format : uint8_t { RGBA8, BGRA8, Depth32F, BC1, BC3, Invalid };
+    enum class Format : uint8_t { RGBA8, BGRA8, Depth32F, BC1, BC3, R8, RG8, Invalid }; // R8, RG8: render targets only
 
     enum Usage : uint32_t { ShaderRead = 1u, RenderTarget = 2u };
     enum class Storage : uint8_t { Default, Private, Shared }; // Default: the CPU may write it (replaceRegion); Shared: it can also read it back
@@ -127,6 +127,8 @@ namespace gpu
         virtual void setFragmentTexture(const TextureRef &texture, uint32_t index) = 0;
         virtual void setFragmentSampler(const SamplerRef &sampler, uint32_t index) = 0;
         virtual void draw(Primitive primitive, uint32_t first, uint32_t count) = 0;
+        // The name the next draws are counted under by a backend that times them (diagnostics).
+        virtual void label(const char *) {}
         virtual void end() = 0;
     };
 

@@ -27,6 +27,15 @@ std::atomic<uint64_t> g_ps2xWaitNs[kPs2xWaitKinds];
 // for the [cpu] line: the rest of that thread is VIF1 command processing.
 std::atomic<uint64_t> g_ps2xVu1RunNs{0}, g_ps2xGifSubmitNs{0};
 std::atomic<uint64_t> g_ps2xVblankLateMaxNs{0}, g_ps2xVblankRebased{0}, g_ps2xGsFinishNs{0}, g_ps2xVif1KickNs{0}, g_ps2xVif1DoneNs{0};
+std::atomic<uint64_t> g_ps2xGsFeedOldestNs{0};
+std::atomic<uint64_t (*)()> g_ps2xGpuOldestWork{nullptr};
+uint64_t ps2xPictureBehindNs() noexcept
+{
+    const uint64_t queued = g_ps2xGsFeedOldestNs.load(std::memory_order_relaxed);
+    const uint64_t now = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    const auto gpu = g_ps2xGpuOldestWork.load(std::memory_order_acquire);
+    return std::max(queued != 0u && now > queued ? now - queued : 0u, gpu ? gpu() : 0u);
+}
 Ps2xMark g_ps2xMarks[256];
 std::atomic<uint32_t> g_ps2xMarkCount{0};
 std::atomic<bool> g_ps2xDmacCompletionQueued{false};

@@ -37,6 +37,8 @@ namespace gpu
             {
             case Format::RGBA8: return MTLPixelFormatRGBA8Unorm;
             case Format::BGRA8: return MTLPixelFormatBGRA8Unorm;
+            case Format::R8: return MTLPixelFormatR8Unorm;
+            case Format::RG8: return MTLPixelFormatRG8Unorm;
             case Format::Depth32F: return MTLPixelFormatDepth32Float;
             case Format::BC1: return MTLPixelFormatBC1_RGBA;
             case Format::BC3: return MTLPixelFormatBC3_RGBA;

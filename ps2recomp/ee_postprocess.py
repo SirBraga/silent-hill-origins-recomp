@@ -19,6 +19,15 @@ ASSIGN = re.compile(r"^(\s*)ctx->pc = (0[xX][0-9a-fA-F]+u);$")
 ANY_ASSIGN = re.compile(r"^\s*ctx->pc = ")
 BRANCH_PC = re.compile(r"^\s*ctx->branch_pc = (0[xX][0-9a-fA-F]+u);$")
 OBSERVER = re.compile(r"\breturn\b|\bruntime\b|\bgoto\b|\bctx->pc\b|\bctx->in_delay_slot = (?!true|false)|ps2_stubs::|ps2_syscalls::|\(rdram, ctx")
+# Constants of the game that became settings: file -> [(generated text, replacement)]; each must be there exactly once.
+PATCHES = {
+    # The shortest frame the game's clock accepts, 1/60 s: with more blanks a second it ran too fast (sho_framerate.cpp).
+    "sub_001D6C08_0x1d6c08.cpp": [
+        ("    PS2X_PC(0x1d6ea4u);\n    SET_GPR_U64(ctx, 1, GPR_U64(ctx, 1) | (uint64_t)(uint16_t)34953);\n",
+         "    PS2X_PC(0x1d6ea4u);\n    SET_GPR_S32(ctx, 1, (int32_t)g_shoShortestFrameBits);\n"),
+        ("// Function: sub_001D6C08\n", "extern uint32_t g_shoShortestFrameBits; // sho_framerate.cpp\n\n// Function: sub_001D6C08\n"),
+    ],
+}
 SIGNATURE = re.compile(r"^void (\w+)\(uint8_t\* rdram, R5900Context\* ctx, PS2Runtime \*runtime\) \{$")
 
 
@@ -81,6 +90,14 @@ def convert(source, restrict=False):
     return "\n".join(out)
 
 
+def patch(name, text):
+    for old, new in PATCHES.get(name, []):
+        if text.count(old) != 1:
+            sys.exit("%s: the text to patch is there %d times" % (name, text.count(old)))
+        text = text.replace(old, new)
+    return text
+
+
 def main():
     folders = [a for a in sys.argv[1:] if not a.startswith("--")]
     if len(folders) != 2:
@@ -103,7 +120,7 @@ def main():
         if "PS2X_EE_FRAME" in source:
             sys.exit(name + ": already converted")
         with open(os.path.join(folders[1], name), "w", encoding="utf-8", newline="") as f:
-            f.write(source if name[:-4] in keep else convert(source.replace("\r\n", "\n"), "--restrict" in sys.argv))
+            f.write(patch(name, source if name[:-4] in keep else convert(source.replace("\r\n", "\n"), "--restrict" in sys.argv)))
 
 
 if __name__ == "__main__":

@@ -5,6 +5,9 @@
 // its unlocked mode, flag 0x339D94). A frame is shown when the handler consumes the "frame ready" byte at 0x6B415C.
 //
 //   SHO_VSYNC_INTERVAL=<n>  replaces the game's 2 with n (1: a new frame every blank, 60 per second).
+//   PS2X_VBLANK_HZ=<61..240> more blanks a second than the console's 60, so that many real frames (with an interval of 1).
+//                           The game's clock takes no frame for shorter than 1/60 s, which would then make everything
+//                           run too fast: that limit (0x1D6EA0, see ee_postprocess.py) becomes the length of a blank.
 //   SHO_FPS=1               prints every 2 s how many new frames were shown per second.
 //
 // Disc streams (FMVs and the IGC.ARC cutscenes) are played at the console's 30 frames a second: the game's player
@@ -28,6 +31,9 @@
 #include <cstring>
 #include <string>
 #include <thread>
+
+uint32_t ps2xVblankHz() noexcept; // EeScheduler.cpp
+uint32_t g_shoShortestFrameBits = 0x3C888889u; // 1/60 s, as the game has it
 
 namespace
 {
@@ -111,6 +117,11 @@ namespace
 
     void applyShoFramerate(PS2Runtime &runtime)
     {
+        if (const uint32_t hz = ps2xVblankHz(); hz > 60u)
+        {
+            const float shortest = 1.0f / float(hz);
+            std::memcpy(&g_shoShortestFrameBits, &shortest, sizeof(shortest));
+        }
         if (const char *v = std::getenv("SHO_VSYNC_INTERVAL"); v && v[0])
         {
             g_interval = static_cast<uint32_t>(std::atoi(v));

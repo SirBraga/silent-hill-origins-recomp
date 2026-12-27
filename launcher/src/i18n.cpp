@@ -56,7 +56,8 @@ namespace launcher
             {"Tela cheia", "Full screen"},
             {"Usa a opção 16:9 do próprio jogo", "Uses the game's own 16:9 option"},
             {"Quadros por segundo", "Frames per second"},
-            {"30 é o original; 60 é mais fluido", "30 is the original; 60 is smoother"},
+            {"30 é o original; acima de 60 exige mais do PC", "30 is the original; above 60 asks more of the PC"},
+            {"Monitor", "Monitor"},
             {"Imagem", "Picture"},
             {"Resolução interna", "Internal resolution"},
             {"Múltiplo da resolução do PS2", "Multiple of the PS2 resolution"},
@@ -77,6 +78,13 @@ namespace launcher
             {"Sombras suaves", "Soft shadows"},
             {"Tira o serrilhado da sombra da lanterna", "Smooths the jagged flashlight shadow"},
             {"Suavidade", "Softness"},
+            {"Halo das luzes", "Light glow (bloom)"},
+            {"Brilho em volta do fogo, da lanterna e dos faróis", "Glow around fire, the flashlight and headlights"},
+            {"Intensidade do halo", "Glow strength"},
+            {"Reduzir granulado", "Reduce film grain"},
+            {"Menos chuvisco na imagem: cores e texturas mais limpas", "Less noise in the picture: cleaner colors and textures"},
+            {"Granulado restante", "Grain left"},
+            {"0 tira tudo", "0 removes all of it"},
 
             // controls page
             {"Teclado e mouse", "Keyboard and mouse"},

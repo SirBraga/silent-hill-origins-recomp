@@ -156,7 +156,8 @@ namespace launcher
         s.customH = toInt(get(ini, "video", "custom_h", "1080"), 1080);
         s.fullscreen = get(ini, "video", "fullscreen", "0") == "1";
         s.widescreen = get(ini, "video", "widescreen", "1") == "1";
-        s.tickRate = std::clamp(toInt(get(ini, "video", "tick_rate", "60"), 60), 30, 60);
+        const int rate = toInt(get(ini, "video", "tick_rate", "60"), 60);
+        s.tickRate = rate == kMonitorRate ? kMonitorRate : rate >= 120 ? 120 : rate >= 60 ? 60 : 30;
         s.internalScale = std::clamp(toInt(get(ini, "video", "internal_scale", "4"), 4), 1, kMaxInternalScale);
         s.gamma = std::clamp((float)std::atof(get(ini, "video", "gamma", "1.15").c_str()), 0.8f, 1.6f);
         s.aa = std::clamp(toInt(get(ini, "video", "aa", get(ini, "video", "fxaa", "1") != "0" ? "1" : "0"), 1), 0, 2);
@@ -166,6 +167,10 @@ namespace launcher
         s.ao = std::clamp((float)std::atof(get(ini, "video", "ao", "0.6").c_str()), 0.05f, 1.0f);
         s.softOn = get(ini, "video", "soft_shadows_on", "0") == "1";
         s.soft = std::clamp((float)std::atof(get(ini, "video", "soft_shadows", "0.6").c_str()), 0.05f, 1.0f);
+        s.bloomOn = get(ini, "video", "bloom_on", "0") == "1";
+        s.bloom = std::clamp((float)std::atof(get(ini, "video", "bloom", "0.5").c_str()), 0.05f, 1.0f);
+        s.grainOn = get(ini, "video", "grain_on", "0") == "1";
+        s.grain = std::clamp((float)std::atof(get(ini, "video", "grain", "0.3").c_str()), 0.0f, 0.95f);
         s.language = get(ini, "game", "language", "pt");
         s.uiLanguage = languageFromCode(get(ini, "launcher", "language", "pt"));
         setLanguage(s.uiLanguage);
@@ -192,6 +197,12 @@ namespace launcher
         save();
     }
 
+    int App::framesPerSecond() const
+    {
+        // The runtime takes 60 to 240; a monitor set to 59.94 Hz reports 59.
+        return s.tickRate == kMonitorRate ? std::clamp(GetMonitorRefreshRate(GetCurrentMonitor()), 60, 240) : s.tickRate;
+    }
+
     void App::save() const
     {
         std::ofstream f(settingsPath());
@@ -199,7 +210,8 @@ namespace launcher
           << "\nfullscreen=" << s.fullscreen << "\nwidescreen=" << s.widescreen << "\ntick_rate=" << s.tickRate
           << "\ninternal_scale=" << s.internalScale << "\ngamma=" << s.gamma
           << "\naa=" << s.aa << "\nsharpen_on=" << s.sharpenOn << "\nsharpen=" << s.sharpen
-          << "\nao_on=" << s.aoOn << "\nao=" << s.ao << "\nsoft_shadows_on=" << s.softOn << "\nsoft_shadows=" << s.soft << "\n\n[input]\ndevice=" << s.inputDevice << "\nmouse_sens=" << s.mouseSens
+          << "\nao_on=" << s.aoOn << "\nao=" << s.ao << "\nsoft_shadows_on=" << s.softOn << "\nsoft_shadows=" << s.soft
+          << "\nbloom_on=" << s.bloomOn << "\nbloom=" << s.bloom << "\ngrain_on=" << s.grainOn << "\ngrain=" << s.grain << "\n\n[input]\ndevice=" << s.inputDevice << "\nmouse_sens=" << s.mouseSens
           << "\n\n[advanced]\nshow_fps=" << s.showFps << "\ndebug=" << s.debug
           << "\n\n[keys]\n";
         for (const auto &a : kActions)
@@ -377,6 +389,14 @@ namespace launcher
             e.push_back({"PS2X_GS_NATIVE_SOFT_SHADOWS", g});
             std::snprintf(g, sizeof g, "%.2f", s.soft);
             e.push_back({"PS2X_SOFT_SHADOWS_AMOUNT", g});
+            std::snprintf(g, sizeof g, "%.2f", s.bloomOn ? s.bloom : 0.0f);
+            e.push_back({"PS2X_GS_NATIVE_BLOOM", g});
+            std::snprintf(g, sizeof g, "%.2f", s.bloom);
+            e.push_back({"PS2X_BLOOM_AMOUNT", g});
+            std::snprintf(g, sizeof g, "%.2f", s.grainOn ? s.grain : 1.0f);
+            e.push_back({"PS2X_GS_NATIVE_GRAIN", g});
+            std::snprintf(g, sizeof g, "%.2f", s.grain);
+            e.push_back({"PS2X_GRAIN_AMOUNT", g});
         }
 
         const Resolution &r = kResolutions[s.resolution];
@@ -387,7 +407,10 @@ namespace launcher
         e.push_back({"SHO_WIDESCREEN", s.widescreen ? "1" : "0"});
         if (s.widescreen) e.push_back({"PS2X_DISPLAY_ASPECT", "1.7778"});
         // 60: a new frame every vertical blank instead of every second one (the game measures its frame length).
-        e.push_back({"SHO_VSYNC_INTERVAL", s.tickRate >= 60 ? "1" : "2"});
+        // Above 60 the vertical blanks themselves come faster; films, disc and sound keep the console's pace.
+        const int fps = framesPerSecond();
+        e.push_back({"SHO_VSYNC_INTERVAL", fps >= 60 ? "1" : "2"});
+        e.push_back({"PS2X_VBLANK_HZ", std::to_string(std::max(fps, 60))});
         e.push_back({"SHO_STREAM_30", "0"});
         e.push_back({"SHO_REAL_CLOCK", "0"});
         // Language: Portuguese takes the English slot, with its text and accented font laid over the disc image. The

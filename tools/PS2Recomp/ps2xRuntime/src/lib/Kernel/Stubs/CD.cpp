@@ -4,6 +4,8 @@
 #include "MPEG.h"
 #include "runtime/ee_scheduler.h"
 
+uint64_t ps2xFieldsQ32() noexcept; // EeScheduler.cpp
+
 namespace ps2_stubs
 {
     namespace
@@ -34,7 +36,7 @@ namespace ps2_stubs
 
         uint64_t currentCdStreamTick(PS2Runtime *runtime)
         {
-            return runtime != nullptr ? runtime->eeScheduler().currentVSyncTick() : 0u;
+            return runtime != nullptr ? ps2xFieldsQ32() >> 32u : 0u;
         }
 
         uint32_t dvdStreamSectorsPerSecond(uint8_t spindleControl)

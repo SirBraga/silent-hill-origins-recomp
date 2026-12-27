@@ -11,6 +11,8 @@
 #include "ps2_log.h"
 #endif
 
+extern uint32_t g_shoShortestFrameBits; // sho_framerate.cpp
+
 // Function: sub_001D6C08
 // Address: 0x1d6c08 - 0x1d72b8
 void sub_001D6C08_0x1d6c08(uint8_t* __restrict rdram, R5900Context* __restrict ctx, PS2Runtime *runtime) {
@@ -827,7 +829,7 @@ label_1d6e94:
     SET_GPR_S32(ctx, 1, (int32_t)((uint32_t)15496 << 16));
     // 0x1d6ea4: 0x34218889  ori         $at, $at, 0x8889
     PS2X_PC(0x1d6ea4u);
-    SET_GPR_U64(ctx, 1, GPR_U64(ctx, 1) | (uint64_t)(uint16_t)34953);
+    SET_GPR_S32(ctx, 1, (int32_t)g_shoShortestFrameBits);
     // 0x1d6ea8: 0x44810800  mtc1        $at, $f1
     PS2X_PC(0x1d6ea8u);
     { uint32_t bits = GPR_U32(ctx, 1); std::memcpy(&ctx->f[1], &bits, sizeof(bits)); }
