@@ -10,7 +10,7 @@ um programa nativo, por isso roda leve e com imagem nítida.
 
 | Sistema | Situação | Download |
 |---|---|---|
-| **Windows** 10/11 64 bits | ✅ Jogável (versão 2.0) | 👉 **[Baixar para Windows](https://github.com/SirBraga/silent-hill-origins-recomp/releases/tag/v2.0-windows)** |
+| **Windows** 10/11 64 bits | ✅ Jogável (versão 2.1) | 👉 **[Baixar para Windows](https://github.com/SirBraga/silent-hill-origins-recomp/releases/tag/v2.1-windows)** |
 | **macOS** (Apple Silicon, M1 ou mais novo, macOS 13+) | ✅ Jogável (versão 1.0) | 👉 **[Baixar para Mac](https://github.com/SirBraga/silent-hill-origins-recomp/releases/tag/v1.0)** |
 
 Todas as versões ficam em [Releases](https://github.com/SirBraga/silent-hill-origins-recomp/releases).
@@ -20,7 +20,21 @@ Todas as versões ficam em [Releases](https://github.com/SirBraga/silent-hill-or
 
 ![Página inicial do launcher](docs/img/launcher-jogar.png)
 
-## 🚀 Novidades da 2.0 (Windows)
+## 🚀 Novidades da 2.1 (Windows)
+
+- **Mais de 60 quadros por segundo:** opção de 120 ou da taxa do monitor, sem acelerar o jogo.
+- **Quadros mais estáveis:** as salas que mais pesavam na placa ficaram mais leves. Quando a placa não dá conta da cena,
+  a resolução interna baixa um degrau (nunca abaixo de 2×) e volta quando sobra folga. A opção se chama **Priorizar os
+  quadros por segundo**, vem ligada e pode ser desligada no launcher ou no menu ESC.
+- **Placas AMD:** novo modo de desenho para os casos em que texturas e letras não apareciam (relatado numa RX 580). Ainda
+  não foi confirmado numa placa AMD: se você tem uma, conte numa
+  [issue](https://github.com/SirBraga/silent-hill-origins-recomp/issues) se funcionou.
+- **Oclusão de ambiente:** não some mais nas transições entre salas.
+- **Halo das luzes** e **Reduzir granulado:** duas opções novas de imagem.
+- **Salvar:** corrigidas as falhas de som e as paradas causadas por disco ocupado.
+- **Corrigida** uma queda rara ao abrir o jogo.
+
+## Novidades da 2.0 (Windows)
 
 - **Muito mais leve:** a parte mais pesada do jogo no processador, a que monta as cenas 3D, agora é código
   nativo escrito à mão. Nas cenas medidas (uma sala e a estrada), ela gasta cerca de um terço do que gastava.
@@ -37,14 +51,17 @@ e a resolução de 5× e 6×.
 - **Imagem em alta resolução:** de 1× a 6× a resolução original (6× para telas 4K), em qualquer
   tamanho de janela ou em tela cheia.
 - **Widescreen 16:9** de verdade, sem esticar a imagem.
-- **60 quadros por segundo** (ou 30, como no original).
+- **60 quadros por segundo** (ou 30, como no original), com opção de 120 ou da taxa do monitor. São quadros de verdade:
+  o jogo não acelera. Os vídeos continuam a 30, como foram gravados.
 - **Em português do Brasil:** todos os textos traduzidos, com acentos. Também dá para jogar em inglês
   e nos outros idiomas do disco.
 - **Melhorias gráficas opcionais**, cada uma com liga/desliga e intensidade ajustável:
   - **Nitidez:** realça detalhes e texturas;
   - **Oclusão de ambiente:** sombras nos cantos e onde os objetos se encostam;
   - **Antisserrilhado** (FXAA ou SMAA): bordas lisas;
-  - **Sombras suaves:** tira os degraus da sombra da lanterna.
+  - **Sombras suaves:** tira os degraus da sombra da lanterna;
+  - **Halo das luzes:** brilho em volta do fogo, da lanterna e dos faróis;
+  - **Reduzir granulado:** menos chuvisco na imagem, com cores e texturas mais limpas.
 - **Controle ou teclado e mouse**, com todos os botões configuráveis.
 - **Launcher fácil:** escolha a ISO uma vez e jogue. Configurações de vídeo, idioma e controles ficam
   todas num só lugar.
@@ -53,14 +70,14 @@ e a resolução de 5× e 6×.
   armas que não quebram, velocidade dupla, encher a vida e revelar os mapas.
 - **Mods e pacotes de texturas.**
 
-Nitidez, oclusão de ambiente e sombras suaves vêm **desligadas**. De fábrica, o jogo abre em 4×, 16:9, 60
+Nitidez, oclusão de ambiente, sombras suaves, halo e redução do granulado vêm **desligados**. De fábrica, o jogo abre em 4×, 16:9, 60
 quadros, com FXAA e as sombras um pouco mais claras; tudo isso muda na página **Vídeo**.
 
 ![Página Vídeo do launcher](docs/img/launcher-video.png)
 
 ## 🎮 Como jogar (Windows)
 
-1. Baixe o `.zip` da [versão para Windows](https://github.com/SirBraga/silent-hill-origins-recomp/releases/tag/v2.0-windows)
+1. Baixe o `.zip` da [versão para Windows](https://github.com/SirBraga/silent-hill-origins-recomp/releases/tag/v2.1-windows)
    e extraia a pasta onde quiser. Ela precisa de uns **3 GB livres**.
 2. Abra **Silent Hill Origins.exe**. O programa não é assinado: se aparecer *"O Windows protegeu o
    computador"*, clique em **Mais informações** e depois em **Executar assim mesmo**.
