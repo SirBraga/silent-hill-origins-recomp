@@ -6,7 +6,7 @@
 # the runtime must be configured with PS2X_ENABLE_AGRESSIVE_LOGS=OFF, see docs/WINDOWS.md)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-2.1}"
+VERSION="${1:-2.1.1}"
 NAME="SilentHillOrigins-Recomp-Windows-$VERSION"
 OUT="$ROOT/dist/$NAME"
 RT="tools/PS2Recomp/out/rt/ps2xRuntime"

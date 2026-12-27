@@ -10,7 +10,7 @@ um programa nativo, por isso roda leve e com imagem nítida.
 
 | Sistema | Situação | Download |
 |---|---|---|
-| **Windows** 10/11 64 bits | ✅ Jogável (versão 2.1) | 👉 **[Baixar para Windows](https://github.com/SirBraga/silent-hill-origins-recomp/releases/tag/v2.1-windows)** |
+| **Windows** 10/11 64 bits | ✅ Jogável (versão 2.1.1) | 👉 **[Baixar para Windows](https://github.com/SirBraga/silent-hill-origins-recomp/releases/tag/v2.1.1-windows)** |
 | **macOS** (Apple Silicon, M1 ou mais novo, macOS 13+) | ✅ Jogável (versão 1.0) | 👉 **[Baixar para Mac](https://github.com/SirBraga/silent-hill-origins-recomp/releases/tag/v1.0)** |
 
 Todas as versões ficam em [Releases](https://github.com/SirBraga/silent-hill-origins-recomp/releases).
@@ -22,6 +22,8 @@ Todas as versões ficam em [Releases](https://github.com/SirBraga/silent-hill-or
 
 ## 🚀 Novidades da 2.1 (Windows)
 
+- **2.1.1:** corrige um erro na troca de imagens com a janela que alguns drivers, como os da AMD, podem não tolerar. O log
+  também passa a dizer quando o driver da placa de vídeo reinicia.
 - **Mais de 60 quadros por segundo:** opção de 120 ou da taxa do monitor, sem acelerar o jogo.
 - **Quadros mais estáveis:** as salas que mais pesavam na placa ficaram mais leves. Quando a placa não dá conta da cena,
   a resolução interna baixa um degrau (nunca abaixo de 2×) e volta quando sobra folga. A opção se chama **Priorizar os
@@ -77,7 +79,7 @@ quadros, com FXAA e as sombras um pouco mais claras; tudo isso muda na página *
 
 ## 🎮 Como jogar (Windows)
 
-1. Baixe o `.zip` da [versão para Windows](https://github.com/SirBraga/silent-hill-origins-recomp/releases/tag/v2.1-windows)
+1. Baixe o `.zip` da [versão para Windows](https://github.com/SirBraga/silent-hill-origins-recomp/releases/tag/v2.1.1-windows)
    e extraia a pasta onde quiser. Ela precisa de uns **3 GB livres**.
 2. Abra **Silent Hill Origins.exe**. O programa não é assinado: se aparecer *"O Windows protegeu o
    computador"*, clique em **Mais informações** e depois em **Executar assim mesmo**.

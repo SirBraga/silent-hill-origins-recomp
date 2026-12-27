@@ -476,7 +476,7 @@ namespace gpu
 
         private:
             void setBytes(const void *data, size_t size);
-            void prepare(Primitive primitive, bool alphaPart = false);
+            bool prepare(Primitive primitive, bool alphaPart = false);
         };
 
         class VulkanBlitEncoder final : public BlitEncoder
@@ -493,9 +493,49 @@ namespace gpu
         };
 
         class VulkanSwapchain;
+        // The semaphores window images are acquired with. One is free again only when the GPU has finished the work that
+        // waited for it: taking them in turns handed out some still in use, which Vulkan forbids. NVIDIA lets it pass.
+        struct AcquireSemaphores
+        {
+            VkDevice device = VK_NULL_HANDLE;
+            std::mutex mutex;
+            std::vector<VkSemaphore> all, free;
+            VkSemaphore take()
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                VkSemaphore s = VK_NULL_HANDLE;
+                if (!free.empty())
+                {
+                    s = free.back();
+                    free.pop_back();
+                    return s;
+                }
+                VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+                if (vkCreateSemaphore(device, &info, nullptr, &s) == VK_SUCCESS)
+                    all.push_back(s);
+                return s;
+            }
+            void give(VkSemaphore s)
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                free.push_back(s);
+            }
+            ~AcquireSemaphores()
+            {
+                for (VkSemaphore s : all)
+                    vkDestroySemaphore(device, s, nullptr);
+            }
+        };
         class VulkanDrawable final : public Drawable
         {
         public:
+            std::shared_ptr<AcquireSemaphores> semaphores;
+            bool submitted = false; // else the semaphore stays signalled, and cannot be used again
+            ~VulkanDrawable() override
+            {
+                if (semaphores && submitted)
+                    semaphores->give(acquired);
+            }
             VulkanSwapchain *swapchain = nullptr;
             VkSwapchainKHR handle = VK_NULL_HANDLE;
             uint32_t index = 0;
@@ -664,8 +704,7 @@ namespace gpu
             VkExtent2D extent{0, 0};
             std::vector<TextureRef> images;
             std::vector<VkSemaphore> rendered;  // per image
-            std::vector<VkSemaphore> acquired;  // ring
-            uint32_t nextAcquire = 0;
+            std::shared_ptr<AcquireSemaphores> acquired;
 #if defined(_WIN32)
             HWND parent = nullptr, child = nullptr;
             std::thread windowThread;
@@ -835,6 +874,8 @@ namespace gpu
             void flushUploads();
             void submit(VkCommandBuffer cb, std::unique_ptr<Retired> retired, const std::vector<VkSemaphore> &waits, const std::vector<VkSemaphore> &signals);
             void retireLoop();
+            void noteLost(const char *what, VkResult result); // once, for the log
+            std::atomic<bool> lost{false};
             void compileLoop();
         };
 
@@ -1123,7 +1164,7 @@ namespace gpu
                 constexpr VkFormatFeatureFlags both = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
                 blitsDepth = (depth.optimalTilingFeatures & both) == both;
             }
-            std::fprintf(stderr, "[native-gs] vulkan: %s, rasterization order %s\n", properties.deviceName, plain ? "not used (plain path)" : rasterOrder ? "yes" : "no (barriers)");
+            std::fprintf(stderr, "[native-gs] vulkan: %s (driver %08x), rasterization order %s\n", properties.deviceName, properties.driverVersion, plain ? "not used (plain path)" : rasterOrder ? "yes" : "no (barriers)");
             return true;
         }
 
@@ -2116,11 +2157,14 @@ namespace gpu
             offsetDirty = true;
         }
 
-        void VulkanRenderEncoder::prepare(Primitive primitive, bool alphaPart)
+        // False when the driver refused the pipeline (already in the log) or a descriptor set: binding nothing crashes it.
+        bool VulkanRenderEncoder::prepare(Primitive primitive, bool alphaPart)
         {
             VulkanDevice &d = *owner->owner;
             const uint32_t depthKey = uint32_t(depth.compare) + (depth.write ? 3u : 0u);
             const VkPipeline wanted = pipeline->get(primitive, withInput || alphaPart, depthKey, true);
+            if (!wanted)
+                return false;
             if (wanted != boundPipeline)
             {
                 vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, wanted);
@@ -2149,6 +2193,8 @@ namespace gpu
             if (setDirty)
             {
                 set = owner->allocateSet();
+                if (!set)
+                    return false;
                 VkDescriptorBufferInfo bufferInfo{uniformBuffer, 0, 256};
                 VulkanTexture *t0 = vk(textures[0] ? textures[0] : d.dummy), *t1 = vk(textures[1] ? textures[1] : d.dummy);
                 VkDescriptorImageInfo image0{VK_NULL_HANDLE, t0->view, VK_IMAGE_LAYOUT_GENERAL}, image1{VK_NULL_HANDLE, t1->view, VK_IMAGE_LAYOUT_GENERAL};
@@ -2185,6 +2231,7 @@ namespace gpu
                 vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d.pipelineLayout, 0, 1, &set, 1, &uniformOffset);
                 offsetDirty = false;
             }
+            return true;
         }
 
         void VulkanRenderEncoder::draw(Primitive primitive, uint32_t first, uint32_t count)
@@ -2199,14 +2246,15 @@ namespace gpu
                 const DepthDesc whole = depth;
                 depth.write = false;
                 depthDirty = true;
-                prepare(primitive, true);
-                drawNow(primitive, first, count);
+                if (prepare(primitive, true))
+                    drawNow(primitive, first, count);
                 depth = whole;
                 depthDirty = true;
             };
             if (alphaFirst)
                 drawAlpha();
-            prepare(primitive);
+            if (!prepare(primitive))
+                return;
             const bool timed = DrawTimes::wanted() && owner->retired->times.begin(cb, name.empty() ? pipeline->desc.fragment : name);
             drawNow(primitive, first, count);
             if (alpha && !alphaFirst)
@@ -2399,7 +2447,8 @@ namespace gpu
             {
                 waits.push_back(d->acquired);
                 signals.push_back(d->rendered);
-                retired->keep.push_back(d);
+                d->submitted = true;
+                retired->keep.push_back(d); // until the GPU has finished
             }
             owner->submit(cb, std::move(retired), waits, signals);
             for (auto &d : drawables)
@@ -2438,13 +2487,24 @@ namespace gpu
             retired->submitted = hostSeconds();
             {
                 std::lock_guard<std::mutex> lock(queueMutex);
-                check(vkQueueSubmit(queue, 1, &info, retired->fence), "vkQueueSubmit");
+                const VkResult result = vkQueueSubmit(queue, 1, &info, retired->fence);
+                if (result != VK_SUCCESS)
+                    noteLost("vkQueueSubmit", result);
             }
             {
                 std::lock_guard<std::mutex> lock(retireMutex);
                 retiring.push_back(std::move(retired));
             }
             retireReady.notify_one();
+        }
+
+        void VulkanDevice::noteLost(const char *what, VkResult result)
+        {
+            if (lost.exchange(true))
+                return;
+            std::fprintf(stderr, "[native-gs] vulkan: %s failed (%d)%s; %s, driver %08x\n", what, int(result),
+                         result == VK_ERROR_DEVICE_LOST ? ": the driver reset the GPU, the picture stops here" : "", properties.deviceName, properties.driverVersion);
+            std::fflush(stderr);
         }
 
         void VulkanDevice::retireLoop()
@@ -2461,7 +2521,8 @@ namespace gpu
                     next = std::move(retiring.front());
                     retiring.pop_front();
                 }
-                vkWaitForFences(device, 1, &next->fence, VK_TRUE, UINT64_MAX);
+                if (const VkResult result = vkWaitForFences(device, 1, &next->fence, VK_TRUE, UINT64_MAX); result != VK_SUCCESS)
+                    noteLost("vkWaitForFences", result);
                 const double end = hostSeconds();
                 // From when it could begin: a full GPU is taken away for 20 to 40 ms at a time for the other programs, which the
                 // GPU's own clock does not show. Not the window's part, which waits for the screen however idle the GPU is.
@@ -2600,12 +2661,13 @@ namespace gpu
         {
             if (!owner)
                 return;
-            vkDeviceWaitIdle(owner->device);
+            {
+                std::lock_guard<std::mutex> lock(owner->queueMutex);
+                vkDeviceWaitIdle(owner->device);
+            }
             destroyImages();
             if (swapchain)
                 vkDestroySwapchainKHR(owner->device, swapchain, nullptr);
-            for (VkSemaphore s : acquired)
-                vkDestroySemaphore(owner->device, s, nullptr);
             if (surface)
                 vkDestroySurfaceKHR(owner->instance, surface, nullptr);
 #if defined(_WIN32)
@@ -2664,7 +2726,10 @@ namespace gpu
         bool VulkanSwapchain::recreate()
         {
             VulkanDevice &d = *owner;
-            vkDeviceWaitIdle(d.device);
+            {
+                std::lock_guard<std::mutex> lock(d.queueMutex);
+                vkDeviceWaitIdle(d.device);
+            }
             destroyImages();
             VkSurfaceCapabilitiesKHR caps{};
             vkGetPhysicalDeviceSurfaceCapabilitiesKHR(d.physical, surface, &caps);
@@ -2737,12 +2802,6 @@ namespace gpu
                 vkCreateSemaphore(d.device, &semaphoreInfo, nullptr, &s);
                 rendered.push_back(s);
             }
-            while (acquired.size() < count + 1u)
-            {
-                VkSemaphore s = VK_NULL_HANDLE;
-                vkCreateSemaphore(d.device, &semaphoreInfo, nullptr, &s);
-                acquired.push_back(s);
-            }
             return true;
         }
 
@@ -2765,9 +2824,18 @@ namespace gpu
 #endif
             for (int attempt = 0; attempt < 2; ++attempt)
             {
-                VkSemaphore semaphore = acquired[nextAcquire];
+                if (!acquired)
+                {
+                    acquired = std::make_shared<AcquireSemaphores>();
+                    acquired->device = owner->device;
+                }
+                const VkSemaphore semaphore = acquired->take();
+                if (!semaphore)
+                    return nullptr;
                 uint32_t index = 0;
                 const VkResult result = vkAcquireNextImageKHR(owner->device, swapchain, UINT64_MAX, semaphore, VK_NULL_HANDLE, &index);
+                if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
+                    acquired->give(semaphore); // untouched by an acquire that failed
                 if (result == VK_ERROR_OUT_OF_DATE_KHR)
                 {
                     if (!recreate())
@@ -2776,12 +2844,12 @@ namespace gpu
                 }
                 if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
                     return nullptr;
-                nextAcquire = (nextAcquire + 1u) % uint32_t(acquired.size());
                 auto out = std::make_shared<VulkanDrawable>();
                 out->swapchain = this;
                 out->handle = swapchain;
                 out->index = index;
                 out->acquired = semaphore;
+                out->semaphores = acquired;
                 out->rendered = rendered[index];
                 out->texture = images[index];
                 return out;

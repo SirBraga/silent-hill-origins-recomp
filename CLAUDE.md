@@ -66,6 +66,13 @@ C++ nativo.
 - **GS em placas AMD, "caminho simples"** (2026-12-27): sem input attachment, rasterization order nem dual-source, que falham em drivers AMD no Windows
   (relato: RX 580, texturas e letras que não aparecem). Ligado sozinho só em AMD no Windows; `PS2X_GS_VULKAN_PLAIN=1/0` força. Imagem idêntica na
   NVIDIA. **Falta confirmar numa AMD de verdade.** `PS2X_GS_VULKAN_POISON=1` enche a memória nova de lixo, para achar leitura do que não foi escrito.
+- **AMD, queda ao entrar no hospital** (relato de 2026-12-27, versão não informada): **não reproduzida** na NVIDIA, no SwiftShader nem no lavapipe. O validador do
+  Vulkan achou dois erros, sem prova de que sejam a causa: na 2.0, com a oclusão ligada, desenho em imagem sem `COLOR_ATTACHMENT` (a 2.1 não tem); na 2.0 e
+  na 2.1, semáforo da janela reusado antes de a placa terminar (`AcquireSemaphores`, corrigido na 2.1.1). Shader recusado agora pula o desenho, e
+  `[native-gs] vulkan: ... failed (-4)` no log é o driver reiniciado. Falta o `runner.log` de quem tem AMD.
+- **Validador do Vulkan e drivers por software:** já estão no Android SDK (`emulator/lib64/vulkan`). Variáveis: `VK_LOADER_LAYERS_DISABLE=~implicit~` (sem ela o SwiftShader
+  falha), `VK_DRIVER_FILES=<...>\lvp_icd.json` (lavapipe: roda o jogo a 60 em 1×), `VK_LAYER_PATH`, `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` e
+  `VK_LAYER_SETTINGS_PATH` (pasta com `vk_layer_settings.txt`). Rodar com `PS2X_GS_VULKAN_PLAIN=1` e `=0` depois de mexer em `gpu_vulkan.cpp`: tem de dar zero erros.
 - **EE, cadeias de DMA:** a cadeia da VIF1 é percorrida enquanto é montada (`ps2_vif1_scan.h`, `PS2X_VIF1_SCAN_VERIFY=1`) e
   os buffers são reaproveitados (`PS2X_DMA_CHAIN_VERIFY=1`).
 - **EE, velocidade** (2026-12-26): o código gerado cobra o tempo que cada instrução levava no PS2, e o jogo dormia até alcançá-lo: 85 a

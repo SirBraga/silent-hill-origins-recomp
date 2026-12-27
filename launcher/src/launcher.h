@@ -32,7 +32,7 @@ namespace launcher
         bool enabled = false;
     };
 
-    constexpr const char *kVersion = "2.1";  // of the release this launcher ships in
+    constexpr const char *kVersion = "2.1.1";  // of the release this launcher ships in
     constexpr int kMaxInternalScale = 6; // 6 x 448 lines covers a 4K screen (2160)
 
     constexpr int kMonitorRate = 0;      // Settings::tickRate: as many frames as the monitor shows
