@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -18,6 +19,7 @@ extern std::atomic<uint64_t> g_ps2xVu1RunNs, g_ps2xGifSubmitNs; // ps2_memory.cp
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <intrin.h>
 #elif defined(__APPLE__)
 #include <mach/mach.h>
 #elif defined(__linux__)
@@ -70,12 +72,60 @@ namespace ps2x_thread_cpu
         }
     }
 
+    namespace
+    {
+#if defined(_WIN32)
+        // Thread cycle counts run at the rate of the time stamp counter.
+        double nsPerCycle()
+        {
+            static const double value = []
+            {
+                const auto begin = std::chrono::steady_clock::now();
+                const uint64_t cycles = __rdtsc();
+                Sleep(20);
+                return double(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count()) / double(__rdtsc() - cycles);
+            }();
+            return value;
+        }
+#endif
+    }
+
+    std::vector<uint64_t> ranNs()
+    {
+        std::vector<uint64_t> ran;
+        std::lock_guard<std::mutex> lock(g_lock);
+        for (const Entry &e : g_threads)
+        {
+#if defined(_WIN32)
+            ULONG64 cycles = 0;
+            QueryThreadCycleTime(e.handle, &cycles);
+            ran.push_back(uint64_t(double(cycles) * nsPerCycle()));
+#else
+            ran.push_back(uint64_t(cpuSeconds(e) * 1e9));
+#endif
+        }
+        return ran;
+    }
+
+    std::string ranBetween(const std::vector<uint64_t> &from, const std::vector<uint64_t> &to)
+    {
+        std::string line;
+        std::lock_guard<std::mutex> lock(g_lock);
+        for (size_t i = 0; i < from.size() && i < to.size() && i < g_threads.size(); ++i)
+        {
+            char one[64];
+            std::snprintf(one, sizeof one, " %s %.1f", g_threads[i].name.c_str(), double(to[i] - from[i]) * 1e-6);
+            line += one;
+        }
+        return line;
+    }
+
     void registerCurrent(const char *name)
     {
         Entry e;
         e.name = name;
 #if defined(_WIN32)
-        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &e.handle, THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0);
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &e.handle, THREAD_QUERY_LIMITED_INFORMATION | THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, 0);
 #elif defined(__APPLE__)
         e.port = mach_thread_self();
 #elif defined(__linux__)
@@ -84,6 +134,82 @@ namespace ps2x_thread_cpu
         e.last = cpuSeconds(e);
         std::lock_guard<std::mutex> lock(g_lock);
         g_threads.push_back(std::move(e));
+    }
+
+    void watchStalls(const std::atomic<uint64_t> &beat, double ms)
+    {
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+        std::thread([&beat, ms]
+        {
+            constexpr int kDeepest = 24;
+            uint64_t seen = beat.load();
+            auto since = std::chrono::steady_clock::now();
+            bool told = false;
+            for (int left = 60; left > 0;)
+            {
+                Sleep(5);
+                const auto now = std::chrono::steady_clock::now();
+                if (const uint64_t value = beat.load(); value != seen)
+                {
+                    if (told)
+                        std::fprintf(stderr, "[stall]   over after %.1f ms\n", std::chrono::duration<double, std::milli>(now - since).count());
+                    seen = value;
+                    since = now;
+                    told = false;
+                }
+                if (told || seen == 0u || std::chrono::duration<double, std::milli>(now - since).count() < ms)
+                    continue;
+                told = true;
+                --left;
+                std::string report;
+                {
+                    std::lock_guard<std::mutex> lock(g_lock);
+                    for (const Entry &e : g_threads)
+                    {
+                        // Nothing may be allocated or printed while the thread is stopped: it may hold that very lock.
+                        DWORD64 at[kDeepest];
+                        int depth = 0;
+                        if (SuspendThread(e.handle) == DWORD(-1))
+                            continue;
+                        CONTEXT c{};
+                        c.ContextFlags = CONTEXT_FULL;
+                        if (GetThreadContext(e.handle, &c))
+                            while (depth < kDeepest && c.Rip != 0u)
+                            {
+                                at[depth++] = c.Rip;
+                                DWORD64 base = 0, frame = 0;
+                                void *data = nullptr;
+                                if (const PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(c.Rip, &base, nullptr))
+                                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, f, &c, &data, &frame, nullptr);
+                                else
+                                {
+                                    c.Rip = *reinterpret_cast<const DWORD64 *>(c.Rsp);
+                                    c.Rsp += 8u;
+                                }
+                            }
+                        ResumeThread(e.handle);
+                        std::string line = "[stall]   " + e.name + ":";
+                        for (int i = 0; i < depth; ++i)
+                        {
+                            HMODULE module = nullptr;
+                            char path[MAX_PATH] = "?", one[MAX_PATH + 24];
+                            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<const char *>(at[i]), &module))
+                                GetModuleFileNameA(module, path, MAX_PATH - 1);
+                            const std::string full(path);
+                            std::snprintf(one, sizeof one, " %s+0x%llx", full.substr(full.find_last_of('\\') + 1u).c_str(), static_cast<unsigned long long>(at[i] - reinterpret_cast<DWORD64>(module)));
+                            line += one;
+                        }
+                        report += line + "\n";
+                    }
+                }
+                // Printed without the lock: with the disc busy the log itself may take its time, and the game asks for that lock.
+                std::fprintf(stderr, "[stall] nothing for %.0f ms\n%s", ms, report.c_str());
+            }
+        }).detach();
+#else
+        (void)beat;
+        (void)ms;
+#endif
     }
 
     void reportIfDue()

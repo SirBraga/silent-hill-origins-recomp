@@ -402,6 +402,7 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_memory.cpp
     src/lib/platform_dl.cpp
     src/lib/ps2_thread_cpu.cpp
+    src/lib/ps2_crash_report.cpp
     src/lib/ps2_pad.cpp
     src/lib/ps2_rom_device.cpp
     src/lib/ps2_vfs.cpp

@@ -218,12 +218,13 @@ inline void hGuarda(VU1Interpreter &ctx, Kick kick, uint32_t ax, uint32_t &an, u
         an = kick(ctx, cycle, kSoTransfere) != 0u ? an : 0u;
 }
 #include "black_vu1_hle_draw.inc"
+#include "black_vu1_hle_veil.inc"
 #define PS2X_VU1_HLE_DRAW 1
 #endif
 
 // ---- Dispatch ----
-enum Familia { FamL, FamP1, FamP2, FamP3, FamP4, FamS, FamC1, FamC2, FamF1, FamF2, FamF3, FamA1, FamA2, FamM, FamC3, FamC4, FamN, FamNenhuma }; // the ones of kPrograma first, in its order
-constexpr const char *kFamilia[FamNenhuma] = {"L", "P1", "P2", "P3", "P4", "S", "C1", "C2", "F1", "F2", "F3", "A1", "A2", "M", "C3", "C4", "N"};
+enum Familia { FamL, FamP1, FamP2, FamP3, FamP4, FamS, FamC1, FamC2, FamF1, FamF2, FamF3, FamA1, FamA2, FamM, FamC3, FamC4, FamN, FamV, FamNenhuma }; // the ones of kPrograma first, in its order
+constexpr const char *kFamilia[FamNenhuma] = {"L", "P1", "P2", "P3", "P4", "S", "C1", "C2", "F1", "F2", "F3", "A1", "A2", "M", "C3", "C4", "N", "V"};
 // Why a lot was left to the recompiled program.
 enum Motivo { Tomado, Estado, Entrada, Vertices, Opcoes, Orcamento, MotivoFim };
 constexpr const char *kMotivo[MotivoFim] = {"taken", "state", "entry", "vertices", "options", "budget"};
@@ -276,7 +277,9 @@ constexpr Programa kPrograma[] = {{hleLotL, kFaixasL, std::size(kFaixasL), kSoma
                                   {nullptr, kFaixasM, std::size(kFaixasM), kSomaM, {0x1d18u, 0x1d18u, 0x0u}},
                                   {nullptr, kFaixasC3, std::size(kFaixasC3), kSomaC3, {0x28a8u, 0x28a8u, 0x0u}},
                                   {nullptr, kFaixasC4, std::size(kFaixasC4), kSomaC4, {0x2b08u, 0x2b08u, 0x0u}},
-                                  {nullptr, kFaixasN, std::size(kFaixasN), kSomaN, {0x168u, 0x168u, 0x0u}}};
+                                  {nullptr, kFaixasN, std::size(kFaixasN), kSomaN, {0x168u, 0x168u, 0x0u}},
+                                  // Black meshes with fog, clipped (the dark side of the sanatorium): the only way through it that the game takes.
+                                  {hleLotV, kFaixasV, std::size(kFaixasV), kSomaV, {0x0f20u, 0x2040u, 0x0be8u}}};
 // The second material of L (0x22a in q1023.y) and of P1..P4 (8 in 1023.x), only in ps2_vu1_native.h: the code that
 // kPrograma does not sum.
 struct Extra { uint16_t faixas[3][2]; uint64_t soma; };
@@ -373,7 +376,7 @@ Motivo aceita(Familia f, const VU1State &s, const uint8_t *mem, uint64_t sobra)
     const uint32_t molde = hW(D, 1018, 1) >> 26; // GIFtag: PACKED, and how many registers
     if (f == FamS)
         return aceitaS(s, D, sobra);
-    bool opcoes = meia(1023, 2) == 0u;
+    bool opcoes = f == FamV || meia(1023, 2) == 0u; // V does not read it
     if (f == FamL || f == FamP3) // no lights, and vertices that are not blended
         opcoes = opcoes && meia(980, 3) == 0u && (hW(D, 1020, 3) & 0x7FFFFFFFu) == 0u;
     if (f == FamL)
@@ -447,6 +450,32 @@ struct Estatistica
     uint64_t nativos[FamNenhuma][4]{}; // by Caminho
     uint64_t lotes[FamNenhuma][MotivoFim]{}, ciclos[FamNenhuma]{}, maior[FamNenhuma]{}, verificados = 0, diferentes = 0, pacotes = 0, chamadas = 0, sujos = 0, pulados = 0, ignorados = 0;
     bool paralelo = false;
+    // The programs of no family: the sum of their first pairs, where they started and the options in q1023.x.
+    struct Fora { uint64_t programa; uint32_t pc, opcoes; uint64_t vezes, ciclos; };
+    std::vector<Fora> fora;
+    size_t emFora = SIZE_MAX; // the one that is running
+    uint64_t comecoFora = 0;
+    void anotaFora(uint64_t programa, uint32_t pc, uint32_t opcoes, uint64_t agora)
+    {
+        size_t i = 0;
+        while (i < fora.size() && (fora[i].programa != programa || fora[i].pc != pc || fora[i].opcoes != opcoes))
+            ++i;
+        if (i == fora.size())
+        {
+            if (i == 64u)
+                return;
+            fora.push_back({programa, pc, opcoes, 0, 0});
+        }
+        ++fora[i].vezes;
+        emFora = i;
+        comecoFora = agora;
+    }
+    void terminaFora(uint64_t agora)
+    {
+        if (emFora < fora.size() && agora > comecoFora)
+            fora[emFora].ciclos += agora - comecoFora;
+        emFora = SIZE_MAX;
+    }
     ~Estatistica()
     {
         if (chamadas != 0 && (ligado("PS2X_VU_HLE_STATS") || verificacao() != 0))
@@ -471,6 +500,8 @@ struct Estatistica
         for (int f = 0; f < FamNenhuma; ++f)
             if (const uint64_t (&n)[4] = nativos[f]; n[Descartado] + n[Desenhado] + n[Recortado] != 0)
                 std::fprintf(stderr, "[vu-hle] %s native: %llu drawn, %llu discarded, %llu cut\n", kFamilia[f], u(n[Desenhado]), u(n[Descartado]), u(n[Recortado]));
+        for (const Fora &x : fora)
+            std::fprintf(stderr, "[vu-hle] no family %016llx pc 0x%x options %u: %llu runs, %llu cycles\n", u(x.programa), x.pc, x.opcoes, u(x.vezes), u(x.ciclos));
         if (verifica)
             std::fprintf(stderr, "[vu-hle] verified=%llu packets=%llu mismatches=%llu%s\n", u(verificados), u(pacotes), u(diferentes), paralelo ? " (side by side)" : "");
         if (ignorados != 0)
@@ -626,7 +657,7 @@ bool VU1Interpreter::hleTry(uint32_t codeSize, uint8_t *vuData, uint32_t dataSiz
     if (hleVerify() == 2 && !HleCheck::comecaParalela(*this, vuData, budgetEnd))
         return false;
     // The family of each image, worked out once.
-    struct Vista { uint64_t hash = 0; Familia f = FamNenhuma; bool valida = false, inicio = false, material2 = false, resto = false; };
+    struct Vista { uint64_t hash = 0, comeco = 0; Familia f = FamNenhuma; bool valida = false, inicio = false, material2 = false, resto = false; };
     static thread_local Vista vistas[256];
     const uint64_t hash = m_analysis->hash;
     uint32_t onde = uint32_t(hash) & 255u; // a room has some twenty of them, in turns
@@ -635,19 +666,30 @@ bool VU1Interpreter::hleTry(uint32_t codeSize, uint8_t *vuData, uint32_t dataSiz
     Vista &v = vistas[onde];
     if (!v.valida || v.hash != hash)
     {
-        v = {hash, FamNenhuma, true, false, false, false};
+        v = {hash, 0, FamNenhuma, true, false, false, false};
 #if defined(PS2X_VU1_HLE_DRAW)
         const auto par = [this](uint32_t pc) { return std::pair<uint32_t, uint32_t>(m_decodedCodeCache[pc >> 3].lower, m_decodedCodeCache[pc >> 3].upper); };
         v.f = familiaDoCodigo(par);
+        v.comeco = somaDoCodigo(par, 0u, 0x138u);
         v.inicio = v.f <= FamC2 && somaDoCodigo(par, 0u, kInicio[v.f].fim) == kInicio[v.f].soma;
         v.material2 = (v.f == FamL || familiaP(v.f) || v.f == FamC2) && temExtra(par, v.f == FamC2 ? kSemLuzC2 : kMaterial2[v.f]);
         v.resto = (v.f == FamL || v.f == FamF2 || v.f == FamC1) && temExtra(par, v.f == FamC1 ? kCorteC1 : kResto[v.f == FamF2]);
 #endif
     }
     const Familia f = v.f;
-    if (f == FamNenhuma)
-        return false;
     Estatistica &st = g_hleStats;
+    if (hleStats())
+        st.terminaFora(m_cycle);
+    if (f == FamNenhuma)
+    {
+        if (hleStats())
+        {
+            uint32_t opcoes;
+            std::memcpy(&opcoes, vuData + 1023u * 16u, 4);
+            st.anotaFora(v.comeco, m_state.pc, opcoes, m_cycle);
+        }
+        return false;
+    }
     if ((++st.chamadas & 0xFFFFu) == 0u && hleStats())
         st.imprime(hleVerify() != 0);
     if (m_state.pc == 0u && f <= FamC2 && !v.inicio)

@@ -6,7 +6,7 @@
 # the runtime must be configured with PS2X_ENABLE_AGRESSIVE_LOGS=OFF, see docs/WINDOWS.md)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-2.0}"
+VERSION="${1:-2.1}"
 NAME="SilentHillOrigins-Recomp-Windows-$VERSION"
 OUT="$ROOT/dist/$NAME"
 RT="tools/PS2Recomp/out/rt/ps2xRuntime"
@@ -47,7 +47,8 @@ Requisitos: Windows 10/11 64 bits, processador com SSE4.2 e placa de vídeo com 
 
 O save fica em orig\mc0 dentro desta pasta. As opções de vídeo (resolução interna até 6x),
 idioma e controles ficam no launcher; nitidez, oclusão de ambiente, SMAA e sombras
-suaves vêm desligados e podem ser ligados lá.
+suaves vêm desligados e podem ser ligados lá. "Priorizar os quadros por segundo" vem
+ligado: baixa a resolução interna nas cenas em que a placa não dá conta.
 
 Dentro do jogo, a tecla ESC abre o menu: opções de imagem e cheats (todos desligados por padrão;
 não são salvos). "Revelar os mapas" fica gravado se você salvar o jogo depois.

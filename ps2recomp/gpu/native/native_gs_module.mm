@@ -21,6 +21,8 @@
 #define GS_AUTORELEASE
 #endif
 #include "gs_decode.h"
+#include "auto_scale.h"
+#include "known_depth.h"
 #include "sprite_texels.h"
 #include "runtime/gs/gs_parallel_api.h"
 #include "third_party/smaa/AreaTex.h"   // SMAA lookup tables (MIT licence, Jimenez et al.)
@@ -173,6 +175,7 @@ namespace
             shufflePipeline = make("quadVertex", "shuffleFragment", F::RGBA8, F::Invalid, V::None);
             // The same, inside a drawing pass on that target (which has a depth attachment): no pass break per shuffle.
             shuffleInPassPipeline = make("quadVertex", "shuffleFragment", F::RGBA8, F::Depth32F, V::None);
+            useScreenSteps = fixedBlend && specializedAvailable && [] { const char *v = std::getenv("PS2X_GS_NATIVE_SCREEN_STEPS"); return !(v && v[0] == '0'); }();
             {
                 gpu::TextureDesc d;
                 d.format = F::Depth32F;
@@ -273,11 +276,14 @@ namespace
             // PS2X_GS_NATIVE_MESH=0: strips one vertex at a time. PS2X_GS_NATIVE_MESH_VERIFY=1: both ways, compared.
             if (const char *mesh = std::getenv("PS2X_GS_NATIVE_MESH"); mesh && mesh[0] == '0')
                 frontend.strips = false;
+            if (const char *blocks = std::getenv("PS2X_GS_NATIVE_UPLOAD_BLOCKS"); blocks && blocks[0] == '0')
+                frontend.wholeBlocks = false;
             if (const char *verify = std::getenv("PS2X_GS_NATIVE_MESH_VERIFY"))
                 frontend.verifyStrips = verify[0] == '1';
             // PS2X_GS_NATIVE_SCALE=<1..8>: internal resolution, as a multiple of the game's own.
             if (const char *wanted = std::getenv("PS2X_GS_NATIVE_SCALE"))
                 scale = uint32_t(std::clamp(std::atoi(wanted), 1, 8));
+            optionScale.store(float(scale));
             if (const char *narrow = std::getenv("PS2X_GS_NATIVE_SCALE_NARROW"); narrow && narrow[0] == '0')
                 scaleMinWidth = 8;
 #if defined(__APPLE__) && !defined(GS_BACKEND_VULKAN)
@@ -871,9 +877,17 @@ namespace
         std::atomic<float> optionBloom{[] { const char *v = std::getenv("PS2X_GS_NATIVE_BLOOM"); const float s = v ? float(std::atof(v)) : 0.0f; return std::clamp(s, 0.0f, 1.0f); }()};
         // PS2X_GS_NATIVE_GRAIN=0..1: how much of the game's film grain is drawn (1: all of it, as the game asks).
         std::atomic<float> optionGrain{[] { const char *v = std::getenv("PS2X_GS_NATIVE_GRAIN"); const float s = v ? float(std::atof(v)) : 1.0f; return std::clamp(s, 0.0f, 1.0f); }()};
+        // The internal resolution asked for, and whether it may go down while the GPU cannot keep up (followScale).
+        // PS2X_GS_NATIVE_AUTO_SCALE=1 turns that on.
+        std::atomic<float> optionScale{1.0f};
+        std::atomic<float> optionAutoScale{[] { const char *v = std::getenv("PS2X_GS_NATIVE_AUTO_SCALE"); return v && v[0] == '1' ? 1.0f : 0.0f; }()};
         void setOption(const char *key, float value)
         {
-            if (std::strcmp(key, "bloom") == 0)
+            if (std::strcmp(key, "scale") == 0)
+                optionScale.store(std::clamp(value, 1.0f, 8.0f));
+            else if (std::strcmp(key, "auto_scale") == 0)
+                optionAutoScale.store(value != 0.0f ? 1.0f : 0.0f);
+            else if (std::strcmp(key, "bloom") == 0)
                 optionBloom.store(std::clamp(value, 0.0f, 1.0f));
             else if (std::strcmp(key, "grain") == 0)
                 optionGrain.store(std::clamp(value, 0.0f, 1.0f));
@@ -981,6 +995,8 @@ namespace
             ensureSceneAo(shown);
             const gpu::TextureRef picture = runSmaa(shown);
             const bool bloom = runBloom(shown);
+            if (device->resizesTextures())
+                flush(false); // apart from the window's part, which waits for the screen (Device::busyNs)
             gpu::DrawableRef drawable = swapchain->nextDrawable(toWindow ? pixelsW : width * scale, toWindow ? pixelsH : height * scale);
             if (!drawable)
                 return 0;
@@ -1291,6 +1307,7 @@ namespace
             gpu::TextureRef texture;
             bool fresh = false; // not drawn to yet: its first pass starts from depth 0
             gpu::TextureRef asColor; // the depth seen as colour, for draws that read the Z buffer as a texture
+            KnownDepth known;        // the meshes whose depth it holds
         };
 
         struct TextureEntry
@@ -1409,7 +1426,7 @@ namespace
             passes = blend.passes;
             const gpu::Specialization values = {u.tme, u.tfx, u.tcc, u.fge, u.abe, u.blendA, u.blendB, u.blendC, u.blendD, u.atst, u.alphaMode, u.writeMode, u.fba, u.colclamp,
                                                 u.destinationHasAlpha, u.texAlphaFixed, u.texIndexed, u.texLinear, u.wrapU, u.wrapV, u.texBox, u.texSelf,
-                                                u.maxLevel != 0u ? 1u : 0u, u.lodFixed != 0u ? 1u : 0u, 0u};
+                                                u.maxLevel != 0u ? 1u : 0u, u.lodFixed != 0u ? 1u : 0u, 0u, u.texReplaced, u.nativeTexel};
             uint64_t key = 0x5EED0000u | (uint64_t(blend.enabled) << 1) | (uint64_t(blend.op) << 2) | (uint64_t(blend.src) << 4) | (uint64_t(blend.dst) << 7) | (uint64_t(blend.writeMask) << 10);
             if (specializedAvailable)
                 for (uint32_t value : values)
@@ -1532,7 +1549,7 @@ namespace
             const bool shaderMask = u.fbmask != 0u && channels == 0xFFu;
             const gpu::Specialization values = {u.tme, u.tfx, u.tcc, u.fge, u.abe, u.blendA, u.blendB, u.blendC, u.blendD, u.atst, u.alphaMode, u.writeMode, u.fba, u.colclamp,
                                                 u.destinationHasAlpha, u.texAlphaFixed, u.texIndexed, u.texLinear, u.wrapU, u.wrapV, u.texBox, u.texSelf,
-                                                u.maxLevel != 0u ? 1u : 0u, u.lodFixed != 0u ? 1u : 0u, shaderMask ? 1u : 0u};
+                                                u.maxLevel != 0u ? 1u : 0u, u.lodFixed != 0u ? 1u : 0u, shaderMask ? 1u : 0u, u.texReplaced, u.nativeTexel};
             uint64_t key = opaque ? 1u : 0u;
             for (uint32_t value : values)
                 key = key * 11u + std::min(value, 10u);
@@ -1814,10 +1831,116 @@ namespace
             }
             displayed.pending = true;
             displayed.taken = false;
+            if (((displayed.dispfb ^ dispfb) & 0x1FFu) != 0u)
+                ++framesShown; // the game reports a flip more than once a frame: both circuits, the same buffer
             displayed.dispfb = dispfb;
             displayed.key = targetKey(uint32_t(dispfb) & 0x1FFu, uint32_t(dispfb >> 9) & 0x3Fu);
+            followScale();
         }
     private:
+        AutoScale autoScale;
+        uint64_t scaleChanges = 0;
+        // Between two frames of the game: the internal resolution the options and the GPU's load ask for.
+        void followScale()
+        {
+            if (!device->resizesTextures())
+                return;
+            // PS2X_GS_NATIVE_SCALE_STEPS=<flips>:<scale>,... (diagnostic): changes at those display flips.
+            static const std::vector<std::pair<uint64_t, uint32_t>> steps = [] {
+                std::vector<std::pair<uint64_t, uint32_t>> list;
+                const char *v = std::getenv("PS2X_GS_NATIVE_SCALE_STEPS");
+                unsigned long long at = 0;
+                unsigned to = 0;
+                int used = 0;
+                while (v && std::sscanf(v, "%llu:%u%n", &at, &to, &used) == 2)
+                {
+                    list.emplace_back(at, std::clamp(to, 1u, 8u));
+                    v += used;
+                    if (*v == ',')
+                        ++v;
+                }
+                return list;
+            }();
+            ++flips;
+            uint32_t wanted = scale;
+            static const double targetRate = [] { const char *v = std::getenv("PS2X_VBLANK_HZ"); return v ? std::clamp(std::atof(v), 30.0, 240.0) : 60.0; }();
+            const uint32_t highest = uint32_t(optionScale.load(std::memory_order_relaxed));
+            if (!steps.empty())
+            {
+                for (const auto &step : steps)
+                    if (step.first == flips)
+                        wanted = step.second;
+            }
+            else if (optionAutoScale.load(std::memory_order_relaxed) != 0.0f)
+                wanted = autoScale.step(nowNs(), {device->busyNs(), device->busyWithWindowNs(), framesShown}, targetRate, scale, 2u, highest);
+            else
+                wanted = highest;
+            // PS2X_GS_NATIVE_AUTO_SCALE_LOG=1: the load it goes by, twice a second or so.
+            if (GS_ENV_FLAG("PS2X_GS_NATIVE_AUTO_SCALE_LOG") && flips % 80u == 0u)
+                std::fprintf(stderr, "[auto-scale] %ux, load %.0f%% (%.0f%% with the window), %.0f frames/s\n", scale, autoScale.own * 100.0, autoScale.all * 100.0, autoScale.rate);
+            if (wanted != scale)
+                resize(wanted);
+        }
+        uint64_t flips = 0, framesShown = 0;
+
+        // Every target drawn at another internal resolution from here on, keeping its picture.
+        void resize(uint32_t wanted)
+        {
+            const uint64_t begin = nowNs();
+            closeBatch();
+            endPass();
+            ensureCommandBuffer();
+            const uint32_t before = scale;
+            auto blit = commandBuffer->blit();
+            std::unordered_map<gpu::Texture *, gpu::TextureRef> made; // a picture two targets share stays shared
+            const auto change = [&](gpu::TextureRef &texture, uint32_t fbw, bool depth) {
+                if (!texture)
+                    return;
+                const uint32_t width = fbw * 64u * wanted, height = kTargetHeight * wanted;
+                if (texture->width == width && texture->height == height)
+                    return;
+                gpu::TextureRef &out = made[texture.get()];
+                if (!out)
+                {
+                    gpu::TextureDesc d;
+                    d.format = texture->format;
+                    d.width = width;
+                    d.height = height;
+                    d.usage = gpu::RenderTarget | gpu::ShaderRead;
+                    d.storage = depth ? gpu::Storage::Private : gpu::Storage::Shared;
+                    out = device->newTexture(d);
+                    blit->resize(texture, out);
+                }
+                texture = out;
+            };
+            scale = wanted;
+            for (auto &entry : targets)
+            {
+                Target &t = entry.second;
+                if (scaleOf(t.fbw) != wanted)
+                    continue;
+                change(t.color, t.fbw, false);
+                change(t.scene, t.fbw, false);
+                change(t.sceneDepth, t.fbw, true);
+                t.copy = nullptr;
+            }
+            for (auto &entry : depths)
+            {
+                const uint32_t fbw = uint32_t(entry.first >> 16);
+                if (scaleOf(fbw) != wanted)
+                    continue;
+                change(entry.second.texture, fbw, true);
+                entry.second.asColor = nullptr;
+                entry.second.known.forget(); // the same meshes cover other pixels now
+            }
+            blit->end();
+            if (awaitedDepth)
+                if (const auto found = made.find(awaitedDepth); found != made.end())
+                    awaitedDepth = found->second.get();
+            displayed.taken = false;
+            ++scaleChanges;
+            std::fprintf(stderr, "[native-gs] internal resolution %ux to %ux (%zu pictures, %.1f ms)\n", before, scale, made.size(), double(nowNs() - begin) / 1e6);
+        }
         void protectDisplayed(uint32_t fbp, uint32_t fbw)
         {
             if (!displayed.pending || displayed.taken || targetKey(fbp, fbw) != displayed.key || GS_ENV_FLAG("PS2X_GS_NATIVE_NO_DISPLAY_COPY"))
@@ -1994,6 +2117,7 @@ namespace
         // them, a line goes to stderr with the "[black-fps]" tag the launcher keeps in recomp/diagnostics/hitches.log
         // (the game's own counters do not see a late GPU: it hands every frame over on time).
         uint64_t windowGpu = 0, windowWorst = 0, windowLate = 0, windowCount = 0, lastGpu = 0, windowPasses = 0, windowDraws = 0, windowPrimitives = 0, windowCopies = 0;
+        uint64_t windowSpent[120] = {};
         void noteScanout()
         {
             ++frameIndex;
@@ -2007,13 +2131,16 @@ namespace
             windowGpu += spent;
             windowWorst = std::max(windowWorst, spent);
             windowLate += spent > 16000000u ? 1u : 0u;
+            windowSpent[windowCount] = spent;
             if (++windowCount < 120u)
                 return;
             // On screen: frames that came more than 25 ms after the one before them are the ones the eye sees.
             const uint64_t shown = g_presented.exchange(0u), late = g_presentLate.exchange(0u), gap = g_presentWorst.exchange(0u);
+            // The median is the game's own cost; the mean also carries the frames another program held back.
+            std::nth_element(windowSpent, windowSpent + 60, windowSpent + 120);
             if (late != 0u || statsEnabled)
-                std::fprintf(stderr, "[black-fps] gpu: %llu of %llu frames reached the screen late (longest gap %.1f ms) | GPU mean %.1f ms, %llu of 120 scanouts over 16 ms | per scanout: %.0f passes, %.0f flush requests, %.0f draws, %.0f primitives, %.1f copies of a target | scale %u\n",
-                             (unsigned long long)late, (unsigned long long)shown, double(gap) / 1e6, double(windowGpu) / 120e6, (unsigned long long)windowLate, double(passes - windowPasses) / 120.0, double(flushRequests - windowFlushes) / 120.0,
+                std::fprintf(stderr, "[black-fps] gpu: %llu of %llu frames reached the screen late (longest gap %.1f ms) | GPU mean %.1f ms, median %.1f ms, %llu of 120 scanouts over 16 ms | per scanout: %.0f passes, %.0f flush requests, %.0f draws, %.0f primitives, %.1f copies of a target | scale %u\n",
+                             (unsigned long long)late, (unsigned long long)shown, double(gap) / 1e6, double(windowGpu) / 120e6, double(windowSpent[60]) / 1e6, (unsigned long long)windowLate, double(passes - windowPasses) / 120.0, double(flushRequests - windowFlushes) / 120.0,
                              double(drawCalls - windowDraws) / 120.0, double(drawn - windowPrimitives) / 120.0, double(selfSamples - windowCopies) / 120.0, scale);
             windowGpu = windowWorst = windowLate = windowCount = 0;
             windowPasses = passes;
@@ -2062,6 +2189,7 @@ namespace
             {
                 if (GS_ENV_FLAG("PS2X_GS_NATIVE_PASS_LOG"))
                     std::fprintf(stderr, "[pass] ended by %s:%d after %llu draws\n", caller, line, (unsigned long long)(drawCalls - passDrawsStart));
+                flushScreenSteps();
                 encoder->end();
                 encoder = nullptr;
                 // PS2X_GS_NATIVE_PASS_TIMES=1 (diagnostic, slow): every pass in a command buffer of its own, so the GPU
@@ -2163,6 +2291,7 @@ namespace
             return entry;
         }
 
+        gpu::TextureRef refreshPages; // the pages on their way, one under the other
         // Brings the pages a host transfer wrote since the last use from the CPU copy of VRAM into the texture.
         void refreshTarget(Target &target, uint32_t psm)
         {
@@ -2181,7 +2310,14 @@ namespace
             if (count != 0u) // pages below the rows in use stay stale without the picture changing
                 ++target.changesSincePresent;
             const uint32_t scale = scaleOf(target.fbw);
-            const uint32_t stride = 64u * scale, rows = pageHeight * scale;
+            // Where the backend can, the pages go up at the game's own size and the GPU repeats their pixels: at 4x the CPU
+            // otherwise writes sixteen times as much, every frame in the rooms that keep textures beside a small target.
+            static const bool nearest = [] { const char *v = std::getenv("PS2X_GS_NATIVE_REFRESH_BILINEAR"); return !(v && v[0] == '1'); }(); // bilinear is experimental, opt-in
+            static const bool byGpu = !GS_ENV_FLAG("PS2X_GS_NATIVE_REFRESH_CPU");
+            const bool enlarge = scale > 1u && nearest && byGpu && device->enlargesCopies();
+            const uint32_t written = enlarge ? 1u : scale; // pixels written here per pixel of the game, each way
+            const uint32_t stride = 64u * written, rows = pageHeight * written;
+            std::vector<std::pair<uint32_t, uint32_t>> places; // of the pages, in the target
             const size_t pageBytes = size_t(stride) * rows * 4u;
             gpu::BufferRef staging = count != 0u ? device->newBuffer(pageBytes * count) : nullptr;
             std::unique_ptr<gpu::BlitEncoder> blit;
@@ -2207,8 +2343,7 @@ namespace
                 // written to VRAM by a transfer shows through later blended layers (Silent Hill Origins' fog over the
                 // pages it uploads to every frame), and repeating each pixel scale x scale made hard square blocks.
                 // PS2X_GS_NATIVE_REFRESH_BILINEAR=1 turns this on (experimental; no measured effect yet).
-                static const bool nearest = [] { const char *v = std::getenv("PS2X_GS_NATIVE_REFRESH_BILINEAR"); return !(v && v[0] == '1'); }(); // bilinear is experimental, opt-in
-                if (nearest || scale == 1u)
+                if (nearest || written == 1u)
                 {
                     // Built in ordinary cached memory and copied once: the staging buffer can be write-combined (discrete GPUs
                     // under Vulkan), where reading back the previous pixel/row per output pixel cost ~250 ms per page set at 4x.
@@ -2221,17 +2356,17 @@ namespace
                     const auto decode = [&](auto pixel) {
                         for (uint32_t y = 0; y < pageHeight; ++y)
                         {
-                            uint32_t *const row = out + size_t(y) * scale * stride;
+                            uint32_t *const row = out + size_t(y) * written * stride;
                             for (uint32_t x = 0; x < 64u; ++x)
                             {
                                 std::memcpy(&pixel, vram.data() + (((base + offsets[y * 64u + x]) & 0x1FFFFFFu) >> 3), sizeof(pixel));
                                 const uint32_t colour = expand(pixel, psm, 0x80u, 0x80u, false);
-                                if (scale == 1u)
+                                if (written == 1u)
                                     row[x] = colour;
                                 else
-                                    std::fill_n(row + size_t(x) * scale, scale, colour);
+                                    std::fill_n(row + size_t(x) * written, written, colour);
                             }
-                            for (uint32_t copy = 1; copy < scale; ++copy)
+                            for (uint32_t copy = 1; copy < written; ++copy)
                                 std::memcpy(row + size_t(copy) * stride, row, size_t(stride) * 4u);
                         }
                     };
@@ -2285,8 +2420,27 @@ namespace
                         }
                     }
                 }
-                blit->copyBufferToTexture(staging, pageBytes * slot, stride * 4u, stride, rows, target.color, x0 * scale, y0 * scale);
+                if (enlarge)
+                    places.emplace_back(x0, y0);
+                else
+                    blit->copyBufferToTexture(staging, pageBytes * slot, stride * 4u, stride, rows, target.color, x0 * scale, y0 * scale);
                 ++slot;
+            }
+            if (!places.empty())
+            {
+                if (!refreshPages || refreshPages->height < rows * slot)
+                {
+                    gpu::TextureDesc d;
+                    d.width = 64u;
+                    d.height = rows * std::max(slot, 128u);
+                    d.usage = gpu::ShaderRead;
+                    d.storage = gpu::Storage::Private;
+                    refreshPages = device->newTexture(d);
+                }
+                blit->copyBufferToTexture(staging, 0, stride * 4u, stride, rows * slot, refreshPages, 0, 0);
+                blit->barrier();
+                for (uint32_t page = 0; page < slot; ++page)
+                    blit->enlarge(refreshPages, 0, page * rows, stride, rows, target.color, places[page].first * scale, places[page].second * scale, scale);
             }
             if (blit)
                 blit->end();
@@ -2883,14 +3037,15 @@ namespace
                 if (x1 > x0 && y1 > y0)
                 {
                     const uint32_t scale = scaleOf(fbw);
-                    encoder->setPipeline(shuffleInPassPipeline);
-                    boundPipeline = shuffleInPassPipeline;
-                    encoder->setDepthState(depthState(false, false, false));
-                    encoder->setScissor(x0 * scale, y0 * scale, (x1 - x0) * scale, (y1 - y0) * scale);
-                    encoder->setFragmentTexture(dummyDepthTexture, 0);
-                    encoder->setFragmentBytes(&u, sizeof(u));
-                    encoder->draw(gpu::Primitive::Triangle, 0, 3);
-                    ++drawCalls;
+                    ScreenStep step;
+                    step.area = step.scissor = {x0 * scale, y0 * scale, x1 * scale, y1 * scale};
+                    step.code = 3u | (u.sourceHalf << 10) | (u.destinationHalf << 11);
+                    step.values = {0u, u.mask16, 0u, 0u};
+                    step.pipeline = shuffleInPassPipeline;
+                    step.depth = depthState(false, false, false);
+                    step.texture = dummyDepthTexture;
+                    step.shuffle = u;
+                    addScreenStep(std::move(step));
                 }
                 return;
             }
@@ -2922,6 +3077,144 @@ namespace
             quad->end();
         }
 
+        // Full-screen draws in a row, over the same rectangle of one target, that each make a pixel's new value from its
+        // old one alone: Silent Hill Origins builds its light and shadow masks with five or six of them (keep what the
+        // alpha says, move green to alpha, fill, ...). Each reads the target it writes, with a barrier before it, and
+        // paints the whole enlarged picture. They are held back until something else is drawn and go out as one draw
+        // with the same result (screenStepsFragment), or one by one while its pipeline is being compiled.
+        // PS2X_GS_NATIVE_SCREEN_STEPS=0: always one by one.
+        struct ScreenStep
+        {
+            KnownDepth::Area area{}, scissor{};      // in pixels of the target: what it paints, and the scissor it was drawn with
+            uint32_t code = 0;                       // see screenStep() in gs_shaders.glsl
+            std::array<uint32_t, 4> values{};        // colour, write mask, alpha reference, TA0
+            gpu::PipelineRef pipeline;               // from here on: how to draw it by itself
+            gpu::DepthStateRef depth;
+            gpu::TextureRef texture;
+            gpu::SamplerRef sampler;
+            Uniforms uniforms{};
+            ShuffleUniforms shuffle{};
+            uint32_t first = 0, count = 0;           // none: the shuffle
+            bool clearsDepth = false;                // it also sets the depth to 0
+        };
+        static constexpr size_t kMostScreenSteps = 8u;
+        std::vector<ScreenStep> screenSteps;
+        bool useScreenSteps = false;
+
+        void addScreenStep(ScreenStep step)
+        {
+            if (!screenSteps.empty() && (screenSteps.size() == kMostScreenSteps || !(screenSteps.back().area == step.area)))
+                flushScreenSteps();
+            screenSteps.push_back(std::move(step));
+            ++drawCalls;
+            if (!useScreenSteps)
+                flushScreenSteps();
+        }
+        void flushScreenSteps()
+        {
+            if (screenSteps.empty())
+                return;
+            const auto scissor = [&](const KnownDepth::Area &a) { encoder->setScissor(a.x0, a.y0, a.x1 - a.x0, a.y1 - a.y0); };
+            const bool clearsDepth = std::any_of(screenSteps.begin(), screenSteps.end(), [](const ScreenStep &step) { return step.clearsDepth; });
+            const KnownDepth::Area &area = screenSteps.front().area;
+            if (const ScreenStep &only = screenSteps.front(); useScreenSteps && screenSteps.size() == 1u && clearsDepth && only.values[1] == 0u &&
+                encoder->clear(area.x0, area.y0, area.x1 - area.x0, area.y1 - area.y0, 0.0f, &only.values[0]))
+            {
+                screenSteps.clear();
+                return;
+            }
+            if (gpu::PipelineRef whole = screenSteps.size() > 1u ? screenStepsPipeline() : nullptr;
+                whole && (!clearsDepth || encoder->clear(area.x0, area.y0, area.x1 - area.x0, area.y1 - area.y0, 0.0f, nullptr)))
+            {
+                std::array<std::array<uint32_t, 4>, kMostScreenSteps> values{};
+                for (size_t i = 0; i < screenSteps.size(); ++i)
+                    values[i] = screenSteps[i].values;
+                encoder->setPipeline(whole);
+                encoder->setDepthState(depthState(false, false, false));
+                scissor(screenSteps.front().area);
+                encoder->setFragmentTexture(dummyDepthTexture, 0);
+                encoder->setFragmentBytes(&values, sizeof(values));
+                encoder->label(("screen steps x" + std::to_string(screenSteps.size())).c_str());
+                encoder->draw(gpu::Primitive::Triangle, 0, 3);
+                boundPipeline = whole;
+            }
+            else
+                for (const ScreenStep &step : screenSteps)
+                {
+                    encoder->setPipeline(step.pipeline);
+                    boundPipeline = step.pipeline;
+                    encoder->setDepthState(step.depth);
+                    scissor(step.scissor);
+                    encoder->setFragmentTexture(step.texture, 0);
+                    if (step.sampler)
+                        encoder->setFragmentSampler(step.sampler, 0);
+                    encoder->label("screen step alone");
+                    if (step.count == 0u)
+                    {
+                        encoder->setFragmentBytes(&step.shuffle, sizeof(step.shuffle));
+                        encoder->draw(gpu::Primitive::Triangle, 0, 3);
+                        continue;
+                    }
+                    encoder->setFragmentTexture(fallbackTexture, 1);
+                    encoder->setVertexBytes(&step.uniforms, sizeof(step.uniforms));
+                    encoder->setFragmentBytes(&step.uniforms, sizeof(step.uniforms));
+                    encoder->draw(gpu::Primitive::Triangle, step.first, step.count);
+                }
+            screenSteps.clear();
+        }
+        gpu::PipelineRef screenStepsPipeline()
+        {
+            gpu::Specialization codes{};
+            uint64_t key = 0x5C4EE57E95ull;
+            for (size_t i = 0; i < screenSteps.size(); ++i)
+            {
+                codes[i] = screenSteps[i].code;
+                key = (key ^ codes[i]) * 0x9FB21C651E98DF25ull;
+                key ^= key >> 31;
+            }
+            {
+                std::lock_guard<std::mutex> lock(specialized->mutex);
+                Specialized &entry = specialized->entries[key];
+                if (entry.state || entry.requested)
+                    return entry.state;
+                entry.requested = true;
+            }
+            gpu::PipelineDesc desc;
+            desc.vertex = "quadVertex";
+            desc.fragment = "screenStepsFragment";
+            desc.color = gpu::Format::RGBA8;
+            desc.depth = gpu::Format::Depth32F;
+            desc.layout = gpu::VertexLayout::None;
+            desc.specialized = true;
+            desc.constants = codes;
+            device->pipelineAsync(desc, [set = specialized, key](gpu::PipelineRef state) {
+              std::lock_guard<std::mutex> ready(set->mutex);
+              set->entries[key].state = state;
+            });
+            return nullptr;
+        }
+        // The pixels a batch of sprites paints, when they are columns side by side that make up one rectangle.
+        static bool spriteColumns(const GpuVertex *vertices, uint32_t count, float scale, const KnownDepth::Area &scissor, KnownDepth::Area &area)
+        {
+            float left = 0.0f, right = 0.0f, top = 0.0f, bottom = 0.0f;
+            for (uint32_t i = 0; i + 6u <= count; i += 6u)
+            {
+                const GpuVertex &a = vertices[i], &b = vertices[i + 5u];
+                if (i == 0u)
+                    left = right = a.x, top = a.y, bottom = b.y;
+                if (a.x != right || a.y != top || b.y != bottom || b.x < a.x || b.y < a.y)
+                    return false;
+                right = b.x;
+            }
+            for (uint32_t i = 1u; i < count; ++i)
+                if (vertices[i].rgba != vertices[0].rgba)
+                    return false;
+            // The vertex shader moves everything half a pixel of the game's; a pixel is painted when its centre is inside.
+            const auto edge = [&](float at, uint32_t low, uint32_t high) { return uint32_t(std::clamp(std::ceil((at + 0.5f) * scale - 0.5f), float(low), float(high))); };
+            area = {edge(left, scissor.x0, scissor.x1), edge(top, scissor.y0, scissor.y1), edge(right, scissor.x0, scissor.x1), edge(bottom, scissor.y0, scissor.y1)};
+            return area.x1 > area.x0 && area.y1 > area.y0;
+        }
+
         void depthCopy()
         {
             const TimedSection section(*this, "depth copy");
@@ -2933,6 +3226,7 @@ namespace
             if (source.texture == destination.texture)
                 return;
             settleSceneDepth(destination.texture);
+            destination.known.forget();
             // ZBUF is written too (always passing, not masked): whatever colour target lives there receives the sprite's Z.
             const uint32_t zbp = uint32_t(ctx.zbuf) & 0x1FFu;
             Target *cleared = ((ctx.zbuf >> 32) & 1u) == 0u && zbp != fbp ? &target(zbp, fbw, 0u) : nullptr;
@@ -3967,8 +4261,6 @@ namespace
             if (x1 <= x0 || y1 <= y0)
                 return;
             const uint32_t scale = scaleOf(fbw);
-            encoder->setScissor(x0 * scale, y0 * scale, (x1 - x0) * scale, (y1 - y0) * scale);
-
             Uniforms u{};
             u.pointSize = float(scale);
             u.paletteScale = paletteScale;
@@ -4032,26 +4324,45 @@ namespace
             u.texReplaced = batch.textured && source && replacedTextures.count(source.get()) != 0 ? 1u : 0u;
             if (u.texSelf != 0u)
                 u.texBox = 1u;
-            encoder->setFragmentTexture(indexPalette ? indexPalette : fallbackTexture, 1);
-
             const gpu::TextureRef &bound = batch.textured ? source : fallbackTexture;
             u.boundWidth = float(bound->width);
             u.boundHeight = float(bound->height);
-            if (batch.textured)
+            const bool linearSampler = ((ctx.tex1 >> 5) & 1u) != 0u || u.texReplaced != 0u;
+            const gpu::SamplerRef boundSampler = batch.textured ? sampler(linearSampler, uint32_t(ctx.clamp) & 3u, uint32_t(ctx.clamp >> 2) & 3u) : sampler(false, 0, 0);
+            bool stateSet = false;
+            const auto setState = [&]
             {
-                const bool linear = ((ctx.tex1 >> 5) & 1u) != 0u || u.texReplaced != 0u;
-                encoder->setFragmentTexture(source, 0);
-                encoder->setFragmentSampler(sampler(linear, uint32_t(ctx.clamp) & 3u, uint32_t(ctx.clamp >> 2) & 3u), 0);
-            }
-            else
-            {
-                encoder->setFragmentTexture(fallbackTexture, 0);
-                encoder->setFragmentSampler(sampler(false, 0, 0), 0);
-            }
+                flushScreenSteps();
+                if (stateSet)
+                    return;
+                stateSet = true;
+                encoder->setScissor(x0 * scale, y0 * scale, (x1 - x0) * scale, (y1 - y0) * scale);
+                encoder->setFragmentTexture(indexPalette ? indexPalette : fallbackTexture, 1);
+                encoder->setFragmentTexture(bound, 0);
+                encoder->setFragmentSampler(boundSampler, 0);
+            };
 
             const bool depthTest = (test & 0x10000u) != 0u && ((test >> 17) & 3u) != 1u, greaterOnly = ((test >> 17) & 3u) == 3u;
             const bool alphaTest = (test & 1u) != 0u && u.atst != 1u;
             const uint32_t afail = (test >> 12) & 3u;
+            // PS2X_GS_NATIVE_KNOWN_DEPTH=0: every draw writes its depth, even where the buffer already holds it.
+            static const bool useKnownDepth = [] { const char *v = std::getenv("PS2X_GS_NATIVE_KNOWN_DEPTH"); return !(v && v[0] == '0'); }();
+            const bool remembers = useKnownDepth && !zmask && (batch.mode & 7u) >= 3u && batch.vertexCount >= 3u;
+            const KnownDepth::Area drawnArea{x0, y0, x1, y1};
+            if (remembers)
+            {
+                // Two batches in a row with the same state are one that a flush cut in two.
+                const std::array<uint64_t, 9> state = {ctx.frame, ctx.zbuf, ctx.test, ctx.tex0, ctx.tex1, ctx.alpha, ctx.scissor, ctx.xyoffset, batch.mode};
+                if (state != meshState)
+                    meshTrail.restart();
+                meshState = state;
+                meshTrail.add(static_cast<const GpuVertex *>(chunk->contents) + batch.firstVertex, sizeof(GpuVertex), batch.vertexCount);
+            }
+            else
+                meshState.fill(~0ull);
+            const bool writesDepth = !zmask && !(remembers && depthTest && depthTarget.known.holds(meshTrail, drawnArea));
+            if (writesDepth && !depthTest)
+                depthTarget.known.forget(); // always passes: the depth may go down
             const auto draw = [&](uint32_t alphaMode, uint32_t writeMode, bool depthWrite)
             {
                 u.alphaMode = alphaMode;
@@ -4078,6 +4389,30 @@ namespace
                     if (!wanted)
                         wanted = pipeline;
                 }
+                if (useScreenSteps && (batch.mode & 7u) == 6u && !depthTest && (!depthWrite || alphaMode == 0u) && writeMode == 0u && u.abe == 0u && u.fge == 0u && u.fba == 0u &&
+                    (u.tme == 0u || (u.texSelf != 0u && u.texIndexed == 0u)))
+                {
+                    ScreenStep step;
+                    step.scissor = {x0 * scale, y0 * scale, x1 * scale, y1 * scale};
+                    const GpuVertex *vertices = static_cast<const GpuVertex *>(chunk->contents) + batch.firstVertex;
+                    const bool atZero = !depthWrite || std::all_of(vertices, vertices + batch.vertexCount, [](const GpuVertex &v) { return v.z == 0.0f; });
+                    if (atZero && spriteColumns(vertices, batch.vertexCount, float(scale), step.scissor, step.area))
+                    {
+                        step.code = (u.tme != 0u ? 2u : 1u) | (u.tfx << 2) | (u.tcc << 4) | (alphaMode << 5) | (u.atst << 6) | (u.texAlphaFixed << 9);
+                        step.values = {vertices[0].rgba, u.fbmask, u.aref, u.ta0};
+                        step.pipeline = wanted;
+                        step.depth = depthState(depthTest, greaterOnly, depthWrite);
+                        step.texture = bound;
+                        step.sampler = boundSampler;
+                        step.uniforms = u;
+                        step.first = batch.firstVertex;
+                        step.count = batch.vertexCount;
+                        step.clearsDepth = depthWrite;
+                        addScreenStep(std::move(step));
+                        return;
+                    }
+                }
+                setState();
                 if (wanted != boundPipeline)
                 {
                     encoder->setPipeline(wanted);
@@ -4119,13 +4454,17 @@ namespace
             };
             // What a failed alpha test still writes: 1 the frame buffer, 2 the depth buffer, 3 colour without alpha.
             const uint32_t failWrite = afail == 1u ? 0u : afail == 2u ? 1u : 2u;
-            const bool failDepth = afail == 2u && !zmask;
+            const bool failDepth = afail == 2u && writesDepth;
             // Failing pixels that only leave the depth buffer alone, in a draw that does not write it anyway (fire and
             // smoke in Silent Hill Origins' burning house): the test decides nothing, and one draw does for two.
-            const bool testDecides = alphaTest && !(afail == 1u && zmask);
+            const bool testDecides = alphaTest && !(afail == 1u && !writesDepth);
             const AlphaOutcome outcome = testDecides ? alphaOutcome(u, source, targetSource || view16Batch || indexPalette, static_cast<const GpuVertex *>(chunk->contents) + batch.firstVertex, batch.vertexCount) : AlphaOutcome::Mixed;
             if (!testDecides || outcome == AlphaOutcome::AllPass)
-                draw(0u, 0u, !zmask);
+            {
+                draw(0u, 0u, writesDepth);
+                if (remembers && writesDepth && depthTest)
+                    depthTarget.known.add(meshTrail, drawnArea);
+            }
             else if (outcome == AlphaOutcome::AllFail)
             {
                 if (afail != 0u)
@@ -4138,12 +4477,14 @@ namespace
             }
             else
             {
-                draw(1u, 0u, !zmask);
+                draw(1u, 0u, writesDepth);
                 if (afail != 0u)
                     draw(2u, failWrite, failDepth);
             }
         }
         gpu::BufferRef boundChunk;
+        KnownDepth::Trail meshTrail; // the triangles drawn with meshState
+        std::array<uint64_t, 9> meshState{};
 
         // What the alpha test does to a whole draw, when the alpha of its texture and vertices already tells. A test that
         // splits the pixels takes two draws over the same area (those that pass, then those that fail); knowing that they

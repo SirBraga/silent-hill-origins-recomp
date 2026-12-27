@@ -49,8 +49,8 @@ def load(path):
 
 def shaders(script):
     """(name, stage, defines) of every shader, as compile_shaders.sh lists them."""
-    for name, stage, define in re.findall(r'^compile (\w+) (vert|frag) -D(\w+)\s*$', script, re.M):
-        yield name, stage, [define]
+    for name, stage, defines in re.findall(r'^compile (\w+) (vert|frag)((?: -D\w+)+)\s*$', script, re.M):
+        yield name, stage, [define[2:] for define in defines.split()]
     # The loop at its end: the main fragment shaders in every combination of the renderer's options.
     for main in re.search(r'^for main in ([\w ]+); do', script, re.M).group(1).split():
         stage = 'STAGE_FS_' + main.upper()
@@ -60,6 +60,9 @@ def shaders(script):
                 defines = [stage] + ['GS_HW_BILINEAR'] * bool(hw) + ['GS_NO_DOWNFILTER'] * bool(nodown)
                 yield 'fs_' + main + hw + nodown, 'frag', defines
                 yield 'fs_' + main + hw + nodown + '_spec', 'frag', defines + ['GS_SPECIALIZED']
+                if main != 'opaque':
+                    yield 'fs_' + main + hw + nodown + '_plain', 'frag', defines + ['GS_PLAIN']
+                    yield 'fs_' + main + hw + nodown + '_spec_plain', 'frag', defines + ['GS_SPECIALIZED', 'GS_PLAIN']
 
 
 def compile_one(library, compiler, source, name, stage, defines):

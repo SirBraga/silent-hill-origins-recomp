@@ -159,6 +159,7 @@ namespace launcher
         const int rate = toInt(get(ini, "video", "tick_rate", "60"), 60);
         s.tickRate = rate == kMonitorRate ? kMonitorRate : rate >= 120 ? 120 : rate >= 60 ? 60 : 30;
         s.internalScale = std::clamp(toInt(get(ini, "video", "internal_scale", "4"), 4), 1, kMaxInternalScale);
+        s.autoScale = get(ini, "video", "auto_scale", "1") == "1";
         s.gamma = std::clamp((float)std::atof(get(ini, "video", "gamma", "1.15").c_str()), 0.8f, 1.6f);
         s.aa = std::clamp(toInt(get(ini, "video", "aa", get(ini, "video", "fxaa", "1") != "0" ? "1" : "0"), 1), 0, 2);
         s.sharpenOn = get(ini, "video", "sharpen_on", "0") == "1";
@@ -208,7 +209,7 @@ namespace launcher
         std::ofstream f(settingsPath());
         f << "[launcher]\nlanguage=" << languageCode(s.uiLanguage) << "\n\n[game]\niso=" << s.iso << "\nlanguage=" << s.language << "\n\n[video]\nresolution=" << s.resolution << "\ncustom_w=" << s.customW << "\ncustom_h=" << s.customH
           << "\nfullscreen=" << s.fullscreen << "\nwidescreen=" << s.widescreen << "\ntick_rate=" << s.tickRate
-          << "\ninternal_scale=" << s.internalScale << "\ngamma=" << s.gamma
+          << "\ninternal_scale=" << s.internalScale << "\nauto_scale=" << s.autoScale << "\ngamma=" << s.gamma
           << "\naa=" << s.aa << "\nsharpen_on=" << s.sharpenOn << "\nsharpen=" << s.sharpen
           << "\nao_on=" << s.aoOn << "\nao=" << s.ao << "\nsoft_shadows_on=" << s.softOn << "\nsoft_shadows=" << s.soft
           << "\nbloom_on=" << s.bloomOn << "\nbloom=" << s.bloom << "\ngrain_on=" << s.grainOn << "\ngrain=" << s.grain << "\n\n[input]\ndevice=" << s.inputDevice << "\nmouse_sens=" << s.mouseSens
@@ -372,6 +373,7 @@ namespace launcher
             e.push_back({"PS2X_GS_PARALLEL_MODULE", nativeModule.string()});
             e.push_back({"PS2X_GS_NATIVE_PRESENT", "1"});
             e.push_back({"PS2X_GS_NATIVE_SCALE", std::to_string(s.internalScale)});
+            e.push_back({"PS2X_GS_NATIVE_AUTO_SCALE", s.autoScale ? "1" : "0"});
             char g[32];
             std::snprintf(g, sizeof g, "%.2f", s.gamma);
             e.push_back({"PS2X_GS_NATIVE_GAMMA", g});

@@ -2,6 +2,9 @@
 """Generates tools/PS2Recomp/ps2xRuntime/src/lib/vu/black_vu1_hle_draw.inc from VU1 traces of the game.
 
   python vu1_hle_draw_gen.py OUT.inc TRACE.bin [TRACE.bin ...]
+  python vu1_hle_draw_gen.py black_vu1_hle_veil.inc prog1-0000-796a5357cb31dbfc.bin
+
+The second form takes a program of extract_vu_programs.py, and makes a file with that one alone.
 
 Translates the whole of each microprogram reachable from its resume addresses, lots that draw included. There is one
 node per (pc, state of the pipelines), so the stalls, the cycles, the Q and the flags each pair sees are constants of
@@ -396,7 +399,7 @@ def fnv(c,m={}):
 #   volta  VI that hold a return address at the resume, in pairs
 #   fixo   ILW that always read the same value (a return address), or one of several
 #   salto  branches that always, or never, are taken: an empty light list, 1020.w = 0, 1023.z = 0 and
-#          1023.x = 10
+#          1023.x = 10; V: 1023.x has the bits of 10
 #   zero   the program tests the zero flags of the MAC, not only the signs
 #   guarda the scratch area of the clipper reaches the other output buffer: a store into the packet in flight first
 #          lets the transfer catch up
@@ -404,15 +407,21 @@ FAM=[('L','f306906b',[0x3968],dict(volta={15:0x198//8},fixo={0x1d0:0x1ff8//8},sa
      ('P1','ecf39b88',[0x10f0,0x2208,0xdc0],{}),('P2','e43bcbb6',[0x11e8,0x2308,0xe88],{}),
      ('P3','9061475d',[0x1c20,0x2d40,0x18c0],dict(salto={0xd0:False,0x4f8:True,0xc08:False,0xc60:True})),
      ('P4','3075dec8',[0x1080,0x22c0,0xc70],{}),
-     ('S','bc29e2b9',[0x2d78],dict(volta={15:0x138//8},fixo={0x170:(0x1000//8,0x1120//8,0x12a0//8,0x13e8//8,0x15d0//8)},guarda=True,zero=True))]
+     ('S','bc29e2b9',[0x2d78],dict(volta={15:0x138//8},fixo={0x170:(0x1000//8,0x1120//8,0x12a0//8,0x13e8//8,0x15d0//8)},guarda=True,zero=True)),
+     ]
+SOLTAS=[('V','796a5357',[0xf20,0xbe8,0x2040],dict(salto={0x110:True}))]
 def main():
     img={}
+    fam=FAM
     for tr in sys.argv[2:]:
+        m=re.search(r'prog1-0000-([0-9a-f]{16})\.bin$',tr)
+        if m:
+            img[m[1]]=open(tr,'rb').read().ljust(16384,b'\0'); fam=[x for x in SOLTAS if m[1].startswith(x[1])]; continue
         for kind,code in recs(tr):
             if kind==b'VUR1': img.setdefault('%016x'%fnv(code),code)
         if all(any(h.startswith(k) for h in img) for _,k,_,_ in FAM): break
     out=[]
-    for n,k,S,o in FAM:
+    for n,k,S,o in fam:
         h=next((h for h in img if h.startswith(k)),None)
         if h is None: sys.exit('no lot of %s in the traces'%n)
         out.append(gera(n,h,img[h],S,**o))

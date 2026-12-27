@@ -70,7 +70,7 @@ namespace gpu
     enum class VertexLayout : uint8_t { None, GsVertex };
 
     // Shader constants that pick the fragment shader's code paths (GS_SPECIALIZED): 25 values, see native_gs_module.
-    using Specialization = std::array<uint32_t, 25>;
+    using Specialization = std::array<uint32_t, 27>;
 
     // Fixed-function blending of the colour output: result = output * src (op) target * dst, colour channels only;
     // alpha is written as the shader gives it. Src1Alpha is the second (dual-source) output's alpha.
@@ -127,6 +127,9 @@ namespace gpu
         virtual void setFragmentTexture(const TextureRef &texture, uint32_t index) = 0;
         virtual void setFragmentSampler(const SamplerRef &sampler, uint32_t index) = 0;
         virtual void draw(Primitive primitive, uint32_t first, uint32_t count) = 0;
+        // Fills a rectangle of the depth attachment, and of the colour one when `color` is given (four bytes), without a
+        // draw. False when the backend cannot: nothing is done then.
+        virtual bool clear(uint32_t /*x*/, uint32_t /*y*/, uint32_t /*width*/, uint32_t /*height*/, float /*depth*/, const uint32_t * /*color*/) { return false; }
         // The name the next draws are counted under by a backend that times them (diagnostics).
         virtual void label(const char *) {}
         virtual void end() = 0;
@@ -138,6 +141,11 @@ namespace gpu
         virtual ~BlitEncoder() = default;
         virtual void copyTexture(const TextureRef &from, uint32_t sx, uint32_t sy, uint32_t width, uint32_t height, const TextureRef &to, uint32_t dx, uint32_t dy) = 0;
         virtual void copyBufferToTexture(const BufferRef &from, size_t offset, uint32_t rowBytes, uint32_t width, uint32_t height, const TextureRef &to, uint32_t dx, uint32_t dy) = 0;
+        // Each pixel repeated scale x scale times. What this encoder copied into `from` counts after a barrier().
+        virtual void enlarge(const TextureRef &, uint32_t /*sx*/, uint32_t /*sy*/, uint32_t /*width*/, uint32_t /*height*/, const TextureRef & /*to*/, uint32_t /*dx*/, uint32_t /*dy*/, uint32_t /*scale*/) {}
+        // The whole of `from` over the whole of `to`, of another size: averaged for colours, the nearest pixel for depth.
+        virtual void resize(const TextureRef & /*from*/, const TextureRef & /*to*/) {}
+        virtual void barrier() {}
         virtual void end() = 0;
     };
 
@@ -193,6 +201,13 @@ namespace gpu
         // Reads back (Shared storage; the work that wrote it must have completed).
         virtual void getBytes(const TextureRef &texture, uint32_t x, uint32_t y, uint32_t width, uint32_t height, void *data, uint32_t rowBytes) = 0;
         virtual BufferRef newBuffer(size_t size) = 0;
+        // Whether BlitEncoder::enlarge works here; without it the caller enlarges on the CPU.
+        virtual bool enlargesCopies() const { return false; }
+        // Whether BlitEncoder::resize works here, and how long work for the game has kept the GPU so far (ns, only grows):
+        // running or held back by other programs, without the waits for the screen.
+        virtual bool resizesTextures() const { return false; }
+        virtual uint64_t busyNs() const { return 0; }
+        virtual uint64_t busyWithWindowNs() const { return 0; } // and with those waits
 
         virtual SamplerRef sampler(const SamplerDesc &desc) = 0;
         virtual DepthStateRef depthState(const DepthDesc &desc) = 0;

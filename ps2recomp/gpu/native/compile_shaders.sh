@@ -17,6 +17,9 @@ compile() { # name stage defines...
 compile vs_main vert -DSTAGE_VS_MAIN
 compile vs_quad vert -DSTAGE_VS_QUAD
 compile fs_shuffle frag -DSTAGE_FS_SHUFFLE
+compile fs_screen_steps frag -DSTAGE_FS_SCREEN_STEPS
+compile fs_shuffle_plain frag -DSTAGE_FS_SHUFFLE -DGS_PLAIN
+compile fs_screen_steps_plain frag -DSTAGE_FS_SCREEN_STEPS -DGS_PLAIN
 compile fs_present frag -DSTAGE_FS_PRESENT
 compile fs_copy frag -DSTAGE_FS_COPY
 compile fs_copy_alpha frag -DSTAGE_FS_COPY_ALPHA
@@ -47,6 +50,9 @@ for main in main opaque hwblend; do
             [[ -n "$nd" ]] && defs+=(-DGS_NO_DOWNFILTER)
             compile "fs_${main}${hw}${nd}" frag "${defs[@]}"
             compile "fs_${main}${hw}${nd}_spec" frag "${defs[@]}" -DGS_SPECIALIZED
+            [[ "$main" == opaque ]] && continue # neither reads the target nor blends
+            compile "fs_${main}${hw}${nd}_plain" frag "${defs[@]}" -DGS_PLAIN
+            compile "fs_${main}${hw}${nd}_spec_plain" frag "${defs[@]}" -DGS_SPECIALIZED -DGS_PLAIN
         done
     done
 done

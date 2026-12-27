@@ -32,7 +32,7 @@ namespace launcher
         bool enabled = false;
     };
 
-    constexpr const char *kVersion = "2.0";  // of the release this launcher ships in
+    constexpr const char *kVersion = "2.1";  // of the release this launcher ships in
     constexpr int kMaxInternalScale = 6; // 6 x 448 lines covers a 4K screen (2160)
 
     constexpr int kMonitorRate = 0;      // Settings::tickRate: as many frames as the monitor shows
@@ -46,6 +46,7 @@ namespace launcher
         bool widescreen = true;
         int tickRate = 60;                // frames per second: 30 (the console's), 60, 120 or kMonitorRate
         int internalScale = 4;            // 1..kMaxInternalScale times the PS2 resolution
+        bool autoScale = true;            // lowers it while the GPU cannot keep the frame rate
         Language uiLanguage = Language::Portuguese; // the launcher's own texts
         std::string language = "pt";      // the game: pt (Brazilian Portuguese, the overlay) or en, fr, de, it, es
         float gamma = 1.15f;              // > 1 lifts the dark tones (native renderer)

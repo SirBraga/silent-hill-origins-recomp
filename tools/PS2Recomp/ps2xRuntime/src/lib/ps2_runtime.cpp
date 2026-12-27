@@ -873,11 +873,15 @@ bool PS2Runtime::stopIopModule(int32_t moduleId, int32_t *result)
 
 ps2x::iop::RpcAbi PS2Runtime::selectIopRpcAbi(const ps2x::iop::RpcAbiRequest &request) const
 {
+    IopEntry iopEntry(nullptr);
     return m_iopSubsystem->selectRpcAbi(request);
 }
 
 bool PS2Runtime::canBindIopRpc(uint32_t sid) const noexcept
 {
+    // The IOP thread adds servers while its modules start: without the lock this read a table being moved (a crash at
+    // start-up once in a hundred or so).
+    IopEntry iopEntry(nullptr);
     return m_iopSubsystem->canBindRpc(sid);
 }
 
@@ -1022,6 +1026,7 @@ void PS2Runtime::resetIop()
 
 ps2x::iop::DebugSnapshot PS2Runtime::iopDebugSnapshot() const
 {
+    IopEntry iopEntry(nullptr);
     return m_iopSubsystem->debugSnapshot();
 }
 

@@ -4,6 +4,7 @@
 
 #include "runtime/gs/ps2_gs_memory.h"
 #include "strip_vertices.h"
+#include "upload_blocks.h"
 
 #include <algorithm>
 #if defined(__aarch64__)
@@ -193,6 +194,7 @@ namespace gsn
 #else
         bool strips = false;
 #endif
+        bool wholeBlocks = true; // host transfers a block at a time (PS2X_GS_NATIVE_UPLOAD_BLOCKS=0: a pixel at a time)
         bool verifyStrips = false;
         uint64_t stripsVerified = 0, stripVerticesVerified = 0, stripMismatches = 0;
 
@@ -376,6 +378,11 @@ namespace gsn
         {
             if (!transferActive)
                 return;
+            if (pendingTransfer.empty() && bytes >= transferExpected && transferExpected != 0u)
+            {
+                commitTransfer(data, transferExpected); // came in one piece: no need to gather it
+                return;
+            }
             const size_t take = std::min<size_t>(bytes, transferExpected - pendingTransfer.size());
             pendingTransfer.insert(pendingTransfer.end(), data, data + take);
             if (pendingTransfer.size() < transferExpected)
@@ -501,35 +508,38 @@ namespace gsn
         void commitTransfer()
         {
             if (pendingTransfer.empty())
-            {
                 transferActive = false;
-                return;
-            }
+            else
+                commitTransfer(pendingTransfer.data(), pendingTransfer.size());
+            pendingTransfer.clear();
+        }
+
+        void commitTransfer(const uint8_t *data, size_t size)
+        {
             // Two interleaved CRC32C lanes (hardware instruction): megabytes of texture data go through this every frame.
             uint32_t lane0 = uint32_t(transferHash), lane1 = uint32_t(transferHash >> 32);
             size_t at = 0;
-            for (; at + 16u <= pendingTransfer.size(); at += 16u)
+            for (; at + 16u <= size; at += 16u)
             {
                 uint64_t first, second;
-                std::memcpy(&first, pendingTransfer.data() + at, 8);
-                std::memcpy(&second, pendingTransfer.data() + at + 8u, 8);
+                std::memcpy(&first, data + at, 8);
+                std::memcpy(&second, data + at + 8u, 8);
                 lane0 = GS_CRC32C_U64(lane0, first);
                 lane1 = GS_CRC32C_U64(lane1, second);
             }
-            for (; at < pendingTransfer.size(); ++at)
-                lane0 = GS_CRC32C_U8(lane0, pendingTransfer[at]);
-            const uint64_t hash = (uint64_t(lane1) << 32 | lane0) ^ (uint64_t(pendingTransfer.size()) * 0x9E3779B97F4A7C15ull);
+            for (; at < size; ++at)
+                lane0 = GS_CRC32C_U8(lane0, data[at]);
+            const uint64_t hash = (uint64_t(lane1) << 32 | lane0) ^ (uint64_t(size) * 0x9E3779B97F4A7C15ull);
             const uint32_t dbp = uint32_t(regs.bitbltbuf >> 32) & 0x3FFFu;
             const bool atOrigin = ((regs.trxpos >> 32) & 0x7FFu) == 0u && ((regs.trxpos >> 48) & 0x7FFu) == 0u;
-            if (pendingTransfer.size() == transferExpected && sink->uploadUnchanged(dbp, atOrigin, hash, transferRectKey()))
+            if (size == transferExpected && sink->uploadUnchanged(dbp, atOrigin, hash, transferRectKey()))
                 transferActive = false;
             else
             {
                 transferHash = hash;
-                writeTransfer(pendingTransfer.data(), uint32_t(pendingTransfer.size()));
+                writeTransfer(data, uint32_t(size));
                 transferActive = false;
             }
-            pendingTransfer.clear();
         }
 
         void writeTransfer(const uint8_t *data, uint32_t bytes)
@@ -635,12 +645,39 @@ namespace gsn
         uint32_t transferX = 0, transferY = 0, carried = 0;
         uint8_t carry[3] = {};
 
+        // A rectangle made of whole blocks, a block at a time (upload_blocks.h). False when it is not one.
+        template <typename Pixel>
+        bool copyBlocks(const Swizzle &layout, const uint8_t *data, uint32_t bytes, uint32_t dbp, uint32_t dbw, uint32_t dx, uint32_t dy, uint32_t width, uint32_t height,
+                        std::vector<uint16_t> &changed)
+        {
+            constexpr uint32_t across = 32u / sizeof(Pixel), down = 8u;
+            const size_t stride = size_t(width) * sizeof(Pixel);
+            if (((dx | width) % across) != 0u || ((dy | height) % down) != 0u || dx + width > 2048u || dy + height > 2048u || transferX != 0u || transferY != 0u || bytes < stride * height)
+                return false;
+            for (uint32_t y = 0; y < height; y += down)
+                for (uint32_t x = 0; x < width; x += across)
+                {
+                    const uint32_t at = layout.bitAddress(dbp, dbw, dx + x, dy + y) >> 3;
+                    const uint16_t block = uint16_t(at >> 8);
+                    const uint8_t *rows = data + stride * y + size_t(x) * sizeof(Pixel);
+                    coveredWords[block >> 6] |= 1ull << (block & 63u);
+                    if (sizeof(Pixel) == 4u ? blocks::write32(vram + at, rows, stride) : blocks::write16(vram + at, rows, stride))
+                        changed.push_back(block);
+                }
+            transferY = height;
+            transferActive = false;
+            return true;
+        }
+
         // Whole-pixel formats, up to eight pixels of a row at a time: they share a block, so the address is one table
         // lookup away from the first one and the change tracking is per group instead of per pixel.
         template <typename Pixel>
         void copyCells(const Swizzle &layout, const uint8_t *data, uint32_t bytes, uint32_t dbp, uint32_t dbw, uint32_t dx, uint32_t dy, uint32_t width, uint32_t height,
                        std::vector<uint16_t> &changed)
         {
+            if constexpr (sizeof(Pixel) >= 2u)
+                if (wholeBlocks && copyBlocks<Pixel>(layout, data, bytes, dbp, dbw, dx, dy, width, height, changed))
+                    return;
             for (uint32_t at = 0; transferActive && at + sizeof(Pixel) <= bytes;)
             {
                 const uint32_t x = (dx + transferX) & 2047u, y = (dy + transferY) & 2047u;

@@ -1,6 +1,7 @@
 #include "ps2_wait.h"
 #include "runtime/ee_scheduler.h"
 #include "EeHitchLog.h"
+#include "ps2_thread_cpu.h"
 
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
@@ -61,9 +62,21 @@ namespace
     uint32_t g_blankHz = 0u;
     uint64_t g_blankMicroseconds = 16667u, g_fieldsQ32 = 0u, g_consoleBlanksRequest = 0u, g_consoleBlanksUntil = 0u;
     uint64_t g_blankFieldsQ32 = 1ull << 32u;
-    // The picture may be this far behind before the game waits. A longer queue keeps the GPU full, and Windows then takes it
-    // away for ~40 ms at a time for the other programs: 110 frames a second either way, but in jerks (measured at 25 and 15).
-    constexpr uint64_t kPictureBehindNs = 10000000u;
+    // The picture may be this far behind before the game waits, or the queue would fill. A frame alone takes over 10 ms from the
+    // game's thread to the GPU in the heavy rooms, with nobody late, so 10 ms held the game back for nothing. A longer queue
+    // also keeps a GPU at its limit full, and Windows then takes it away for the other programs: the renderer lowers its
+    // resolution before that (auto_scale.h). PS2X_PICTURE_BEHIND_MS=<ms> changes it.
+    const uint64_t kPictureBehindNs = [] { const char *v = std::getenv("PS2X_PICTURE_BEHIND_MS"); return uint64_t(v ? std::clamp(std::atoi(v), 2, 100) : 20) * 1000000u; }();
+    // Above 60 a blank this much late (in eighths of a period) still keeps the phase of the ones before it: the next one comes
+    // sooner and no frame is lost. Half a period, as at 60, is 3 ms at 165: every small delay of the PC cost a frame.
+    // PS2X_VBLANK_SLACK=<eighths> changes it.
+    int64_t latePeriodEighths()
+    {
+        static const int64_t value = [] { const char *v = std::getenv("PS2X_VBLANK_SLACK"); return v ? std::clamp(std::atoi(v), 4, 32) : 16; }();
+        return value;
+    }
+    uint64_t g_blankWaitNs = 0u, g_blankLostNs = 0u; // since the last [vblank] line (PS2X_EE_HITCH_LOG)
+    uint32_t g_blankWaits = 0u, g_blankLosses = 0u, g_blankCount = 0u;
     constexpr auto kLongestPictureWait = std::chrono::milliseconds(50);
     constexpr uint64_t kMaxLongerBlankMicroseconds = 100000u; // a longer stop is not a slow stretch
 
@@ -224,33 +237,50 @@ namespace
     // At every vertical blank, with the guest code it interrupted (0 when every thread was asleep).
     void hitchCheck(uint32_t pc, uint32_t ra)
     {
+        // PS2X_EE_STALL_LOG=<ms>: also where every thread is once no blank came for that long.
+        static const bool watching = []
+        {
+            const char *value = std::getenv("PS2X_EE_STALL_LOG");
+            if (value && std::atof(value) > 0.0)
+                ps2x_thread_cpu::watchStalls(g_ps2xVblanks, std::atof(value));
+            return value != nullptr;
+        }();
+        (void)watching;
         ++g_hitchCode[{pc, ra}];
         struct Mark
         {
             uint64_t at = 0;
             HitchTotals totals;
             std::map<std::pair<int, int>, uint64_t> idle;
+            std::vector<uint64_t> ran;
+            uint64_t gsRoom = 0;
         };
         static Mark frame, period;
         static uint64_t flips = 0;
         const uint64_t now = ps2x_hitch::nowNs(), flipsNow = g_ps2xDisplayFlips.load(std::memory_order_relaxed);
         const HitchTotals totals = hitchTotals();
+        const uint64_t gsRoom = g_ps2xWaitNs[kPs2xWaitVu1ForGsRoom].load(std::memory_order_relaxed);
         if (flipsNow != flips)
         {
             if (frame.at != 0u && double(now - frame.at) * 1e-6 > ps2x_hitch::thresholdMs())
             {
                 hitchPrint("no new frame for", now - frame.at, frame.totals, totals, frame.idle);
                 hitchPrintCode();
+                const uint64_t fed = g_ps2xGsFeedOldestNs.load(std::memory_order_relaxed);
+                const auto gpuWork = g_ps2xGpuOldestWork.load(std::memory_order_acquire);
+                std::fprintf(stderr, "[ee-hitch]   ran (ms):%s | VU1 waited for the GS %.1f ms; oldest work now: GS %.1f ms, GPU %.1f ms\n",
+                             ps2x_thread_cpu::ranBetween(frame.ran, ps2x_thread_cpu::ranNs()).c_str(), double(gsRoom - frame.gsRoom) * 1e-6,
+                             fed && fed < now ? double(now - fed) * 1e-6 : 0.0, gpuWork ? double(gpuWork()) * 1e-6 : 0.0);
             }
             g_hitchCode.clear();
             flips = flipsNow;
-            frame = {now, totals, g_hitchIdle};
+            frame = {now, totals, g_hitchIdle, ps2x_thread_cpu::ranNs(), gsRoom};
         }
         if (now - period.at >= 2000000000u)
         {
             if (period.at != 0u && totals.reads != period.totals.reads)
                 hitchPrint("disc busy, last", now - period.at, period.totals, totals, period.idle);
-            period = {now, totals, g_hitchIdle};
+            period = {now, totals, g_hitchIdle, {}, 0u};
         }
     }
 
@@ -2307,10 +2337,28 @@ void EeScheduler::processDueDeadlines()
                 // waits instead, and the game makes the frames that fit.
                 if (g_blankHz > 60u)
                 {
-                    const auto giveUp = std::chrono::steady_clock::now() + kLongestPictureWait;
+                    const auto waitBegin = std::chrono::steady_clock::now();
+                    const auto giveUp = waitBegin + kLongestPictureWait;
+                    bool waited = false;
                     while (ps2xPictureBehindNs() > kPictureBehindNs && std::chrono::steady_clock::now() < giveUp &&
                            !m_stopRequested.load(std::memory_order_acquire))
+                    {
+                        waited = true;
                         std::this_thread::sleep_for(std::chrono::microseconds(500));
+                    }
+                    if (waited)
+                    {
+                        ++g_blankWaits;
+                        g_blankWaitNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitBegin).count());
+                    }
+                    if (++g_blankCount >= g_blankHz * 2u)
+                    {
+                        if (ps2x_hitch::enabled())
+                            std::fprintf(stderr, "[vblank] of %u: %u waited for the picture (%.1f ms), %u came too late to keep the pace (%.1f ms lost)\n", g_blankCount, g_blankWaits,
+                                         double(g_blankWaitNs) / 1e6, g_blankLosses, double(g_blankLostNs) / 1e6);
+                        g_blankCount = g_blankWaits = g_blankLosses = 0u;
+                        g_blankWaitNs = g_blankLostNs = 0u;
+                    }
                 }
                 uint64_t longer = 0u; // microseconds
                 auto nextHostDeadline = nextBlankAfter(scheduled.hostDeadline);
@@ -2325,7 +2373,8 @@ void EeScheduler::processDueDeadlines()
                         {
                         }
                     }
-                    if (nextHostDeadline < hostNow + blankPeriod() / 2)
+                    const auto soonest = g_blankHz > 60u ? hostNow + blankPeriod() - blankPeriod() * latePeriodEighths() / 8 : hostNow + blankPeriod() / 2;
+                    if (nextHostDeadline < soonest)
                     {
                         const auto dropped = hostNow - scheduled.hostDeadline;
                         nextHostDeadline = hostNow + blankPeriod();
@@ -2335,6 +2384,8 @@ void EeScheduler::processDueDeadlines()
                         // measures its frames, and for the sound: frames are lost, not speed.
                         if (g_blankHz > 60u)
                         {
+                            ++g_blankLosses;
+                            g_blankLostNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(dropped).count());
                             longer = std::min<uint64_t>(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(dropped).count()), kMaxLongerBlankMicroseconds);
                             g_blankFieldsQ32 += ((longer * 60u) << 32u) / 1000000u;
                         }

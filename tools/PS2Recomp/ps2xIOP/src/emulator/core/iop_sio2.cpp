@@ -1,4 +1,5 @@
 #include "iop_sio2.h"
+#include "ps2x/iop/card_writes.h"
 
 #include <algorithm>
 #include <array>
@@ -609,6 +610,7 @@ namespace ps2x::iop::detail
         card.image.assign(size, 0xFFu); // erased flash = unformatted card
         std::error_code ec;
         const std::filesystem::path path{card.path};
+        finishCardWrites(); // of an earlier run of the console
         if (std::filesystem::exists(path, ec))
         {
             std::ifstream in(path, std::ios::binary);
@@ -626,6 +628,7 @@ namespace ps2x::iop::detail
             }
             card.dirty = false;
         }
+        beginCardWrites(card.path, card.image);
         return true;
     }
 
@@ -650,19 +653,10 @@ namespace ps2x::iop::detail
         if (!card.dirty || card.path.empty() || card.image.empty())
             return;
         // Only the bytes that changed: the whole 8.6 MB image after every page made a save stutter and a format
-        // (a thousand erased blocks) take minutes.
+        // (a thousand erased blocks) take minutes. Another thread writes them (card_writes.h).
         const size_t from = std::min(card.dirtyFrom, card.image.size()), to = std::min(card.dirtyTo, card.image.size());
-        std::fstream out(card.path, std::ios::binary | std::ios::in | std::ios::out);
-        if (!out)
-        {
-            std::ofstream whole(card.path, std::ios::binary | std::ios::trunc);
-            whole.write(reinterpret_cast<const char *>(card.image.data()), static_cast<std::streamsize>(card.image.size()));
-        }
-        else if (to > from)
-        {
-            out.seekp(static_cast<std::streamoff>(from));
-            out.write(reinterpret_cast<const char *>(card.image.data() + from), static_cast<std::streamsize>(to - from));
-        }
+        if (to > from)
+            queueCardWrite(card.path, from, card.image.data() + from, to - from);
         card.dirty = false;
         card.dirtyFrom = card.dirtyTo = 0;
     }

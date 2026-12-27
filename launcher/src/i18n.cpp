@@ -61,6 +61,8 @@ namespace launcher
             {"Imagem", "Picture"},
             {"Resolução interna", "Internal resolution"},
             {"Múltiplo da resolução do PS2", "Multiple of the PS2 resolution"},
+            {"Priorizar os quadros por segundo", "Prioritize frame rate"},
+            {"Baixa a resolução interna nas cenas em que a placa não dá conta", "Lowers the internal resolution in scenes the GPU cannot keep up with"},
             {"Gama", "Gamma"},
             {"Acima de 1 clareia as sombras", "Above 1 brightens the shadows"},
             {"Renderizador", "Renderer"},

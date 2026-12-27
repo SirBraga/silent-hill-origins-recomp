@@ -39,12 +39,33 @@ C++ nativo.
 - **VU1:** alto nível, em C++ nativo escrito à mão, **ligado por padrão** (`src/lib/vu/ps2_vu1_native.h`, uma `Malha*` por
   família de programas; `ps2_vu1_hle.cpp` reconhece o programa e confere). O que a versão nativa não cobre volta para o código
   recompilado (`ps2recomp/rebuild_vu.sh`), com o mesmo resultado, só mais lento. Medido em 11 salas e na estrada: ficam fora a
-  C1 com 1023.x=8 (~0,4% da VU no saguão) e a L com pc 0 (0,01%). `PS2X_VU_NATIVE=0` ou `PS2X_VU_HLE=0` desligam;
+  C1 com 1023.x=8 (~0,4% da VU no saguão) e a L com pc 0 (0,01%). A família V (`black_vu1_hle_veil.inc`, gerada por
+  `vu1_hle_draw_gen.py` a partir do programa extraído) cobre as malhas pretas com névoa do mezanino e do corredor leste do sanatório. `PS2X_VU_NATIVE=0` ou `PS2X_VU_HLE=0` desligam;
   `PS2X_VU_HLE_VERIFY=1` (sombra) ou `=2` (lado a lado, com lixo no que não é mantido) comparam e exigem `mismatches=0`;
-  `PS2X_VU_HLE_STATS=1` mostra os lotes aceitos e recusados por família. A comparação deixa o jogo lento.
+  `PS2X_VU_HLE_STATS=1` mostra os lotes aceitos e recusados por família e, em `no family`, os programas que nenhuma reconhece. A comparação deixa o jogo lento.
 - **VU0:** recompilada, sem passar pelo interpretador.
 - **GS, malhas inteiras:** o renderizador lê a tira de uma vez (`strip_vertices.h`). `PS2X_GS_NATIVE_MESH=0` desliga e
   `PS2X_GS_NATIVE_MESH_VERIFY=1` compara. O caminho do Metal ainda não foi compilado com isso.
+- **GS, texturas reenviadas a cada quadro** (piscina, palco): a transferência é copiada por bloco (`upload_blocks.h`,
+  `PS2X_GS_NATIVE_UPLOAD_BLOCKS=0` desliga; teste: `upload_blocks_test.cpp`), a placa amplia as páginas
+  (`PS2X_GS_NATIVE_REFRESH_CPU=1` volta à CPU) e a apresentação entra na fila do GS sem parar o jogo (`PS2X_GS_PRESENT_WAIT=1` volta).
+- **GS, camadas de tela cheia** (2026-12-27): o jogo pinta a tela ~23 vezes por quadro nas salas com lanterna; com o shader vazio ainda sobram 3/4 do
+  tempo da placa, então o ganho vem de pintar menos vezes, não de baratear o pixel. (1) `known_depth.h`: a malha da sala é redesenhada a cada
+  passada de luz; se a profundidade dela já está lá, não é regravada, e o teste de alfa que só decidia isso não vira dois desenhos
+  (`PS2X_GS_NATIVE_KNOWN_DEPTH=0` desliga; teste: `known_depth_test.cpp`). (2) `ScreenStep`: preenchimentos, releituras do próprio quadro e trocas de
+  canal seguidas saem num desenho só, com a mesma conta (`PS2X_GS_NATIVE_SCREEN_STEPS=0` desliga). (3) limpar cor e Z é `vkCmdClearAttachments`.
+  Imagem idêntica nas 5 gravações. Sala de exame, 4× com todos os efeitos, 1080p: 7,4 para 6,3 ms no replay.
+- **GS, resolução interna automática** (2026-12-27; launcher e menu ESC: "Priorizar os quadros por segundo", ligada por padrão): na GTX 1660 Ti, 4× com
+  todos os efeitos cabe raspando em 165 Hz e, com a placa cheia, o Windows a empresta aos outros programas por 20 a 40 ms de cada vez (106 a 140
+  quadros). `auto_scale.h` baixa um degrau (mínimo 2×) quando a placa enche ou quadros se perdem, desfaz se não ajudou e só sobe com muita
+  folga. Troca com o jogo aberto, sem perder a imagem (`resize`, ~4 ms na primeira vez); a lista do menu ESC também vale na hora.
+  `PS2X_GS_NATIVE_AUTO_SCALE=1` liga, `..._AUTO_SCALE_LOG=1` mostra a carga, `PS2X_GS_NATIVE_SCALE_STEPS=<flip>:<escala>,...` força trocas no replay.
+  Teste: `auto_scale_test.cpp`. Medir com outro jogo 3D em primeiro plano não vale: o Windows
+  segura a imagem do teste (70 a 110 quadros em qualquer resolução); com um programa comum na frente, 165 no exame. `PS2X_GS_VULKAN_PRESENT=mailbox`
+  escapa disso, mas derruba o Stage para 97; prioridade na placa (D3DKMT) não mudou nada.
+- **GS em placas AMD, "caminho simples"** (2026-12-27): sem input attachment, rasterization order nem dual-source, que falham em drivers AMD no Windows
+  (relato: RX 580, texturas e letras que não aparecem). Ligado sozinho só em AMD no Windows; `PS2X_GS_VULKAN_PLAIN=1/0` força. Imagem idêntica na
+  NVIDIA. **Falta confirmar numa AMD de verdade.** `PS2X_GS_VULKAN_POISON=1` enche a memória nova de lixo, para achar leitura do que não foi escrito.
 - **EE, cadeias de DMA:** a cadeia da VIF1 é percorrida enquanto é montada (`ps2_vif1_scan.h`, `PS2X_VIF1_SCAN_VERIFY=1`) e
   os buffers são reaproveitados (`PS2X_DMA_CHAIN_VERIFY=1`).
 - **EE, velocidade** (2026-12-26): o código gerado cobra o tempo que cada instrução levava no PS2, e o jogo dormia até alcançá-lo: 85 a
@@ -56,8 +77,9 @@ C++ nativo.
   O piso de 1/60 s que o jogo dá à duração do quadro (0x1D6EA0) vira a duração do vblank (`PATCHES` em `ee_postprocess.py`).
   Vídeos e cartão de memória pedem de volta os 60 vblanks (`ps2xConsoleBlanksFor`); quem conta vblanks como relógio usa
   `ps2xFieldsQ32`. Acima de 60, um vblank atrasado vale o tempo que passou: o PC fraco perde quadros, não velocidade.
-  Se a placa não acompanha, o vblank espera (`ps2xPictureBehindNs`, 10 ms): sem isso a fila enchia e o jogo parava até 0,7 s.
-  GTX 1660 Ti, 4× com todos os efeitos: estrada ~155; sala de exame 131 a 155 (a placa é o limite, ~7,3 ms por quadro).
+  Se a placa não acompanha, o vblank espera (`ps2xPictureBehindNs`, 20 ms, `PS2X_PICTURE_BEHIND_MS`): sem isso a fila enchia e o jogo parava até 0,7 s.
+  Um vblank atrasado até dois períodos não perde quadro: o seguinte vem mais cedo (`PS2X_VBLANK_SLACK`, em oitavos de período, padrão 16; 4 = antes).
+  Antes, 3 ms de atraso já custavam um quadro (157 a 162 com a placa folgada). `[vblank]` com `PS2X_EE_HITCH_LOG` mostra esperas e perdas.
 - **Cheats** (menu ESC > Cheats): `ps2recomp/overrides/sho_cheats.cpp` registra a página em `ps2_cheats.h`; o menu só
   desenha o que foi registrado. Desligados por padrão e não são salvos. A tabela de cheats dos desenvolvedores
   (0x338758) ficou no jogo, mas só é enviada ao entrar numa área; por isso os cheats são aplicados a cada quadro.
@@ -86,7 +108,13 @@ Resolvidas:
   espalhado pequeno e `fullBarrier` nomeia os estágios. (2) Ao entrar numa sala, enquanto os shaders compilavam, desenhava o genérico que lê o
   destino, e `OverlapRun` testava ~11 mil triângulos na CPU (15 ms). Agora o substituto usa a mesma mistura fixa (`standInPipeline`). Na troca
   de andar do elevador o buraco foi de 49-66 para 34-42 ms; sobra um quadro atrasado, do ritmo do jogo.
-  Em aberto: em 2 de 18 corridas do roteiro `salvar` a 120, o toque no ponto de salvar não abriu a tela; nunca se repetiu depois.
+  Em aberto: em 2 de 18 corridas do roteiro `salvar` a 120, o toque no ponto de salvar não abriu a tela; voltou 1 vez em ~35 a 165 (2026-12-27), causa não achada.
+- **Queda rara ao abrir** (2026-12-27, ~1 em 100): a thread do jogo consultava a tabela de servidores RPC do IOP (`canBindIopRpc`) sem a trava,
+  enquanto a thread do IOP registrava os módulos. Toda chamada ao IOP a partir de `PS2Runtime` precisa de um `IopEntry`
+  (`IopEntry(nullptr)` só trava, sem adiantar o IOP). Achada pelo `[crash]`; nomes das funções: `toolchains/scripts/simb.py`.
+- **Som falhando e jogo parado ao salvar** (2026-12-27): cada página gravada no memory card abria, escrevia e fechava o arquivo na thread
+  do jogo; com o disco ocupado eram até décimos de segundo de jogo e som parados. Agora outra thread grava, na mesma ordem
+  (`card_writes.h`; teste: `iop_card_writes_tests.cpp`), e `finishCardWrites` espera tudo ir para o arquivo antes de o jogo sair.
 - **AO sumia nas transições de sala** (2026-12-26): ao sair de uma sala, o jogo copia o último quadro para a área do Z (bloco 7168) e o
   redesenha em 2D, cada vez mais escuro, por ~50 quadros; sem 3D novo, os efeitos caíam no 6º. Agora a cena 3D e a oclusão acompanham
   a cópia (`keepSceneOfCopy`) e o redesenho (`noteHeldPicture`). Gravar uma porta: `toolchains/scripts/gfx_porta.py`.
@@ -117,6 +145,10 @@ Resolvidas:
 
 ## Diagnóstico rápido
 
+- Se o jogo cair, o log termina com `[crash]`: exceção, módulo+deslocamento, registradores e pilha (`ps2_crash_report.cpp`, só Windows).
+- Parada sem ninguém trabalhando: `PS2X_EE_HITCH_LOG=45` diz quanto cada thread rodou ("ran") em cada buraco, `PS2X_EE_STALL_LOG=80` mostra
+  a pilha de todas quando nenhum vblank sai por 80 ms (módulo+deslocamento), e `PS2X_GS_NATIVE_SLOW_LOG=15` os comandos lentos da placa.
+  Cuidado: o próprio log e a captura do som para teste param a thread que escreve quando o disco está cheio de trabalho.
 - `[cpu]` no log: CPU por thread. `PS2X_IOP_RECOMP_STATS=1`: quanto do IOP ainda é interpretado.
   `PS2X_VU_RECOMP_STATS=1`: o mesmo para o VU (e `PS2X_VU_RECOMP_CAPTURE=<pasta>` salva programas não capturados).
 - Em caminho quente, ler `getenv` uma vez só (`static const`): no Windows cada chamada custa de 20 a 55 mil ciclos.

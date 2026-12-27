@@ -78,6 +78,8 @@ layout(constant_id = 21) const uint k_texSelf = 0u;
 layout(constant_id = 22) const uint k_hasLevels = 0u;
 layout(constant_id = 23) const uint k_lodFixed = 0u;
 layout(constant_id = 24) const uint k_hasMask = 0u;
+layout(constant_id = 25) const uint k_texReplaced = 0u;
+layout(constant_id = 26) const uint k_nativeTexel = 0u;
 #define S(field) k_##field
 #define HAS_LEVELS (k_hasLevels != 0u)
 #define LOD_FIXED (k_lodFixed != 0u)
@@ -121,9 +123,16 @@ void main()
 
 // -------------------------------------------------------------------------------------------------------------- fragment
 
-#if defined(STAGE_FS_MAIN) || defined(STAGE_FS_SHUFFLE)
+#if defined(STAGE_FS_MAIN) || defined(STAGE_FS_SHUFFLE) || defined(STAGE_FS_SCREEN_STEPS)
 // The pixel being drawn to (Metal: [[color(0)]]).
+#if defined(GS_PLAIN)
+// The plain path (gpu_vulkan.cpp, VulkanDevice::plain): from a copy of the target taken just before the draw.
+layout(set = 0, binding = 4) uniform texture2D destinationCopy;
+#define DESTINATION() texelFetch(sampler2D(destinationCopy, smp), ivec2(gl_FragCoord.xy), 0)
+#else
 layout(input_attachment_index = 0, set = 0, binding = 4) uniform subpassInput destinationInput;
+#define DESTINATION() subpassLoad(destinationInput)
+#endif
 #endif
 
 #if defined(STAGE_FS_MAIN) || defined(STAGE_FS_OPAQUE) || defined(STAGE_FS_HWBLEND) || defined(STAGE_FS_DEPTH_COPY) || defined(STAGE_FS_DEPTH_COPY_CLEAR)
@@ -600,7 +609,7 @@ layout(set = 0, binding = 0, std140) uniform ShuffleBlock { uint sourceHalf, des
 layout(location = 0) out vec4 outColor;
 void main()
 {
-    const vec4 destination = subpassLoad(destinationInput);
+    const vec4 destination = DESTINATION();
     const uvec4 d = uvec4(RND(destination * 255.0));
     uint word = d.r | (d.g << 8) | (d.b << 16) | (d.a << 24);
     uint source = word;
@@ -611,6 +620,73 @@ void main()
     const uint merged = (old & sh.mask16) | (from & ~sh.mask16 & 0xFFFFu);
     word = (word & ~(0xFFFFu << shift)) | (merged << shift);
     outColor = vec4(float(word & 255u), float((word >> 8) & 255u), float((word >> 16) & 255u), float(word >> 24)) / 255.0;
+}
+#endif
+
+#if defined(STAGE_FS_SCREEN_STEPS)
+// Several full-screen draws in a row that each turn a pixel into another by its own value (a fill, the frame read in
+// place, a channel shuffle), worked out in one go: see ScreenStep in native_gs_module.mm. Vulkan only (on Metal each of
+// them reads the pixel from tile memory). Integers throughout, the same values as shade() and the shuffle.
+layout(constant_id = 0) const uint k_step0 = 0u;
+layout(constant_id = 1) const uint k_step1 = 0u;
+layout(constant_id = 2) const uint k_step2 = 0u;
+layout(constant_id = 3) const uint k_step3 = 0u;
+layout(constant_id = 4) const uint k_step4 = 0u;
+layout(constant_id = 5) const uint k_step5 = 0u;
+layout(constant_id = 6) const uint k_step6 = 0u;
+layout(constant_id = 7) const uint k_step7 = 0u;
+layout(set = 0, binding = 0, std140) uniform StepsBlock { uvec4 values[8]; } st; // colour, write mask, alpha reference, TA0
+layout(location = 0) out vec4 outColor;
+uvec4 unpackBytes(uint v) { return uvec4(v & 255u, (v >> 8) & 255u, (v >> 16) & 255u, v >> 24); }
+uvec4 screenStep(uint code, uvec4 v, uvec4 d)
+{
+    const uint kind = code & 3u;
+    if (kind == 0u)
+        return d;
+    if (kind == 3u)
+    {
+        const bool upper = ((code >> 10) & 1u) != 0u;
+        const uint from = upper ? d.b | (d.a << 8) : d.r | (d.g << 8);
+        const bool toUpper = ((code >> 11) & 1u) != 0u;
+        const uint old = toUpper ? d.b | (d.a << 8) : d.r | (d.g << 8);
+        const uint merged = (old & v.y) | (from & ~v.y & 0xFFFFu);
+        const uvec2 half2 = uvec2(merged & 255u, merged >> 8);
+        return toUpper ? uvec4(d.rg, half2) : uvec4(half2, d.ba);
+    }
+    uvec4 c = unpackBytes(v.x);
+    if (kind == 2u)
+    {
+        uvec4 t = d;
+        if (((code >> 9) & 1u) != 0u) t.a = v.w;
+        const uint tfx = (code >> 2) & 3u;
+        const bool tcc = ((code >> 4) & 1u) != 0u;
+        const uvec3 modulated = min((t.rgb * c.rgb) >> 7, uvec3(255u));
+        if (tfx == 0u) c = uvec4(modulated, tcc ? min((t.a * c.a) >> 7, 255u) : c.a);
+        else if (tfx == 1u) c = uvec4(t.rgb, tcc ? t.a : c.a);
+        else c = uvec4(min(modulated + c.a, uvec3(255u)), !tcc ? c.a : tfx == 2u ? min(t.a + c.a, 255u) : t.a);
+    }
+    if (((code >> 5) & 1u) != 0u)
+    {
+        const uint a = c.a, r = v.z, atst = (code >> 6) & 7u;
+        const bool pass = atst == 0u ? false : atst == 1u ? true : atst == 2u ? a < r : atst == 3u ? a <= r : atst == 4u ? a == r : atst == 5u ? a >= r : atst == 6u ? a > r : a != r;
+        if (!pass)
+            return d;
+    }
+    const uvec4 keep = unpackBytes(v.y);
+    return (c & ~keep & 255u) | (d & keep);
+}
+void main()
+{
+    uvec4 d = uvec4(RND(DESTINATION() * 255.0));
+    d = screenStep(k_step0, st.values[0], d);
+    d = screenStep(k_step1, st.values[1], d);
+    d = screenStep(k_step2, st.values[2], d);
+    d = screenStep(k_step3, st.values[3], d);
+    d = screenStep(k_step4, st.values[4], d);
+    d = screenStep(k_step5, st.values[5], d);
+    d = screenStep(k_step6, st.values[6], d);
+    d = screenStep(k_step7, st.values[7], d);
+    outColor = vec4(d) / 255.0;
 }
 #endif
 
@@ -747,7 +823,11 @@ void main()
 #if defined(STAGE_FS_MAIN) || defined(STAGE_FS_OPAQUE) || defined(STAGE_FS_HWBLEND)
 layout(location = 0, index = 0) out vec4 outColor;
 #if defined(STAGE_FS_HWBLEND)
+#if defined(GS_PLAIN)
+layout(constant_id = 27) const uint k_factorInAlpha = 0u; // the colour half of a draw made in two: the blend factor goes out as the alpha
+#else
 layout(location = 0, index = 1) out vec4 outFactor; // dual-source blend factor
+#endif
 #endif
 float hwFactor = 1.0;
 
@@ -839,7 +919,7 @@ bool shade(vec4 destination, out vec4 result)
                 lod = LOD_FIXED ? u.lodK : log2(1.0 / abs(vStq.z)) * u.lodScale + u.lodK;
                 lod = clamp(floor(lod + 0.5), 0.0, float(u.maxLevel));
             }
-            if (u.texReplaced != 0u)
+            if (S(texReplaced) != 0u)
             {
                 // A replacement from a texture pack: its own alpha is 0..255 (opaque = 255), the GS works in 0..128.
                 // Explicit gradients: the same level choice as Metal's implicit sample, valid in non-uniform flow.
@@ -864,7 +944,7 @@ bool shade(vec4 destination, out vec4 result)
             }
 #endif
 #if !defined(GS_NO_DOWNFILTER)
-            else if (u.nativeTexel != 0u && lod == 0.0 && max(length(stepX * size), length(stepY * size)) * u.pointSize > 1.05)
+            else if (S(nativeTexel) != 0u && lod == 0.0 && max(length(stepX * size), length(stepY * size)) * u.pointSize > 1.05)
             {
                 // A texture drawn smaller than it is, unfiltered: the texel the game's own pixel would show.
                 const float scale = u.pointSize;
@@ -963,7 +1043,7 @@ bool shade(vec4 destination, out vec4 result)
 void main()
 {
 #if defined(STAGE_FS_MAIN)
-    const vec4 destination = subpassLoad(destinationInput); // reads the pixel it writes to (programmable blending)
+    const vec4 destination = DESTINATION(); // reads the pixel it writes to (programmable blending)
 #else
     const vec4 destination = vec4(0.0); // draws that just replace the pixel: no read of the target
 #endif
@@ -972,7 +1052,12 @@ void main()
         discard;
     outColor = result;
 #if defined(STAGE_FS_HWBLEND)
+#if defined(GS_PLAIN)
+    if (k_factorInAlpha != 0u)
+        outColor.a = hwFactor;
+#else
     outFactor = vec4(hwFactor);
+#endif
 #endif
 }
 #endif

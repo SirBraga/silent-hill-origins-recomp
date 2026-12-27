@@ -510,6 +510,8 @@ namespace ui
             if (segmented("scale", sc, kMaxInternalScale, &v, 300)) s.internalScale = v + 1;
             rowEnd();
             separator();
+            toggleRow("Priorizar os quadros por segundo", "Baixa a resolução interna nas cenas em que a placa não dá conta", &s.autoScale);
+            separator();
             sliderRow("Gama", "Acima de 1 clareia as sombras", "gamma", &s.gamma, 0.8f, 1.6f, "%.2f");
             if (!native)
             {

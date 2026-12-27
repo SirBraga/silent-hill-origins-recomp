@@ -55,6 +55,8 @@ constant uint k_texSelf [[function_constant(21)]];
 constant uint k_hasLevels [[function_constant(22)]];
 constant uint k_lodFixed [[function_constant(23)]];
 constant uint k_hasMask [[function_constant(24)]];
+constant uint k_texReplaced [[function_constant(25)]];
+constant uint k_nativeTexel [[function_constant(26)]];
 #define S(field) k_##field
 #define HAS_LEVELS (k_hasLevels != 0)
 #define LOD_FIXED (k_lodFixed != 0)
@@ -841,7 +843,7 @@ static float4 shade(VertexOut in, float4 destination, texture2d<float> tex, text
                 lod = LOD_FIXED ? u.lodK : log2(1.0 / abs(in.stq.z)) * u.lodScale + u.lodK;
                 lod = clamp(floor(lod + 0.5), 0.0, float(u.maxLevel));
             }
-            if (u.texReplaced != 0)
+            if (S(texReplaced) != 0u)
             {
                 // A replacement from a texture pack: its own alpha is 0..255 (opaque = 255), the GS works in 0..128.
                 t = round(tex.sample(smp, coordinate) * 255.0);
@@ -873,7 +875,7 @@ static float4 shade(VertexOut in, float4 destination, texture2d<float> tex, text
             }
 #endif
 #if !defined(GS_NO_DOWNFILTER)
-            else if (u.nativeTexel != 0u && lod == 0.0 && max(length(stepX * float2(tex.get_width(), tex.get_height())), length(stepY * float2(tex.get_width(), tex.get_height()))) * u.pointSize > 1.05)
+            else if (S(nativeTexel) != 0u && lod == 0.0 && max(length(stepX * float2(tex.get_width(), tex.get_height())), length(stepY * float2(tex.get_width(), tex.get_height()))) * u.pointSize > 1.05)
             {
                 // A texture drawn smaller than it is, unfiltered: at the game's resolution each pixel shows one texel out
                 // of several and the fine detail drops out; drawn larger, every texel shows. Silent Hill Origins' map is

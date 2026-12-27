@@ -2258,7 +2258,8 @@ namespace
             {"Suavizar bordas: FXAA", "Edge smoothing: FXAA"},
             {"Suavizar bordas: SMAA", "Edge smoothing: SMAA"},
             {"Resolução interna: %dx", "Internal resolution: %dx"},
-            {"A nova resolução vale ao abrir o jogo de novo.", "The new resolution applies the next time the game starts."},
+            {"Priorizar os quadros por segundo", "Prioritize frame rate"},
+            {"Baixa a resolução interna nas cenas pesadas.", "Lowers the internal resolution in heavy scenes."},
             {"Fechar o jogo", "Quit game"},
             {"ESC volta ao jogo", "ESC returns to the game"},
             {"Voltar", "Back"},
@@ -2384,6 +2385,7 @@ void PS2DebugPanel::setMenuOpen(PS2Runtime &runtime, bool open)
             if (const char *v = std::getenv("PS2X_GS_NATIVE_GRAIN")) m_menuGrainOn = std::atof(v) < 1.0;
             if (const char *v = std::getenv("PS2X_GRAIN_AMOUNT")) m_menuGrain = std::clamp(float(std::atof(v)), 0.0f, 0.95f);
             if (const char *v = std::getenv("PS2X_GS_NATIVE_SCALE")) m_menuScale = std::clamp(std::atoi(v), 1, 6);
+            if (const char *v = std::getenv("PS2X_GS_NATIVE_AUTO_SCALE")) m_menuAutoScale = v[0] == '1';
             if (const char *v = std::getenv("PS2X_SOFT_SHADOWS_AMOUNT")) m_menuSoft = std::clamp(float(std::atof(v)), 0.05f, 1.0f);
         }
     }
@@ -2560,7 +2562,6 @@ bool PS2DebugPanel::drawMainPage(PS2Runtime &runtime, float scale)
         runtime.gs().setNativeOption("smaa", m_menuAa == 2 ? 1.0f : 0.0f);
         writeLauncherVideoKey("aa", std::to_string(m_menuAa));
     }
-    static const int startScale = m_menuScale;
     char scaleLabel[64];
     const auto labelScale = [&scaleLabel](int value) { std::snprintf(scaleLabel, sizeof scaleLabel, menuText("Resolução interna: %dx"), value); return scaleLabel; };
     ImGui::SetNextItemWidth(-1.0f);
@@ -2570,12 +2571,18 @@ bool PS2DebugPanel::drawMainPage(PS2Runtime &runtime, float scale)
             if (ImGui::Selectable(labelScale(value), value == m_menuScale))
             {
                 m_menuScale = value;
+                runtime.gs().setNativeOption("scale", float(value));
                 writeLauncherVideoKey("internal_scale", std::to_string(value));
             }
         ImGui::EndCombo();
     }
-    if (m_menuScale != startScale)
-        menuHelp(menuText("A nova resolução vale ao abrir o jogo de novo."), scale);
+    if (ImGui::Checkbox(menuText("Priorizar os quadros por segundo"), &m_menuAutoScale))
+    {
+        runtime.gs().setNativeOption("auto_scale", m_menuAutoScale ? 1.0f : 0.0f);
+        writeLauncherVideoKey("auto_scale", m_menuAutoScale ? "1" : "0");
+    }
+    if (m_menuAutoScale)
+        menuHelp(menuText("Baixa a resolução interna nas cenas pesadas."), scale);
     ImGui::Spacing();
     ImGui::Separator();
     ImGui::PushStyleColor(ImGuiCol_Button, {0.55f, 0.12f, 0.1f, 1.0f});

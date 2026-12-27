@@ -14,6 +14,7 @@ add_library(ps2_iop STATIC
     src/emulator/core/iop_memory.cpp
     src/emulator/core/iop_spu2.cpp
     src/emulator/core/iop_sio2.cpp
+    src/emulator/core/iop_card_writes.cpp
     src/emulator/services/iop_module_loader.cpp
     src/emulator/services/iop_rpc.cpp
     src/emulator/imports/iop_cdvd.cpp
@@ -49,6 +50,10 @@ if(PS2X_IOP_BUILD_TESTS)
     add_executable(ps2_iop_emulator_tests tests/iop_emulator_tests.cpp)
     target_link_libraries(ps2_iop_emulator_tests PRIVATE ps2_iop)
     add_test(NAME ps2_iop_emulator_tests COMMAND ps2_iop_emulator_tests)
+
+    add_executable(ps2_iop_card_writes_tests tests/iop_card_writes_tests.cpp)
+    target_link_libraries(ps2_iop_card_writes_tests PRIVATE ps2_iop)
+    add_test(NAME ps2_iop_card_writes_tests COMMAND ps2_iop_card_writes_tests)
 
     add_executable(ps2_iop_import_tests tests/iop_import_tests.cpp)
     target_link_libraries(ps2_iop_import_tests PRIVATE ps2_iop)

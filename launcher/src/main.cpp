@@ -80,6 +80,7 @@ int main()
     ui::loadIcons(app.root);
     ui::State st;
     if (const char *pg = std::getenv("LAUNCHER_PAGE")) st.page = std::atoi(pg);
+    double lastDrawn = 0.0;
     while (!WindowShouldClose())
     {
         if (IsFileDropped())
@@ -88,7 +89,19 @@ int main()
             if (f.count > 0) ui::onFileDropped(app, st, f.paths[0]);
             UnloadDroppedFiles(f);
         }
-        app.running();  // refreshes the status when the game exits
+        const bool playing = app.running();  // refreshes the status when the game exits
+        // The graphics card belongs to the game: with it open, or with this window behind another, the picture is drawn a
+        // few times a second instead of sixty, unless the mouse is on it.
+        const bool resting = !shot && (playing || !IsWindowFocused() || IsWindowMinimized());
+        const bool touched = IsWindowResized() || (IsCursorOnScreen() && (GetMouseDelta().x != 0.0f || GetMouseDelta().y != 0.0f || GetMouseWheelMove() != 0.0f)) ||
+                             IsMouseButtonDown(MOUSE_BUTTON_LEFT) || IsMouseButtonReleased(MOUSE_BUTTON_LEFT);
+        if (resting && (IsWindowMinimized() || !touched) && GetTime() - lastDrawn < 0.5)
+        {
+            WaitTime(0.03);
+            PollInputEvents();
+            continue;
+        }
+        lastDrawn = GetTime();
         BeginDrawing();
         ClearBackground({13, 14, 16, 255});
         rlImGuiUiScale = std::clamp(std::min(GetScreenWidth() / 1180.0f, GetScreenHeight() / 760.0f), 0.5f, 1.0f);

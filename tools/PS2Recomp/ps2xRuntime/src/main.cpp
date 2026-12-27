@@ -1,5 +1,7 @@
 #include "ps2_runtime.h"
 #include "games_database.h"
+#include "runtime/ps2_crash_report.h"
+#include "ps2x/iop/card_writes.h"
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
 #include "ps2_debug_panel.h"
 #endif
@@ -174,6 +176,7 @@ int main(int argc, char *argv[])
 {
 #if defined(_WIN32)
     timeBeginPeriod(1);
+    ps2xInstallCrashReport();
 #endif
     // First line of every log: which build ran (logs get mixed up between versions otherwise).
     std::fprintf(stderr, "[build] %s %s\n", __DATE__, __TIME__);
@@ -263,6 +266,7 @@ int main(int argc, char *argv[])
 #endif
         std::cout.flush();
         std::cerr.flush();
+        ps2x::iop::finishCardWrites(); // _Exit waits for no thread, and the game may close right after a save
         std::_Exit(0);
     }
     catch (const std::exception &e)
@@ -276,5 +280,6 @@ int main(int argc, char *argv[])
 
     std::cout.flush();
     std::cerr.flush();
+    ps2x::iop::finishCardWrites();
     std::_Exit(1);
 }

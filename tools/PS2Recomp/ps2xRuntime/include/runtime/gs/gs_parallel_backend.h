@@ -33,7 +33,7 @@ class GSParallelBackend final : public GSRasterBackend {
  // the caller and replayed in order on a worker, so the game thread no longer waits for the GPU inside
  // paraLLEl-GS flushes or behind the presenter. Anything that reads GPU state drains the stream first.
  // PS2X_GS_PARALLEL_THREAD=0 keeps the old synchronous feed.
- enum:uint32_t{kFeedGif=1,kFeedReg,kFeedImage,kFeedClear,kFeedFlush};
+ enum:uint32_t{kFeedGif=1,kFeedReg,kFeedImage,kFeedClear,kFeedFlush,kFeedPresent};
  static constexpr size_t kFeedSegmentBytes=256u*1024u;
  static constexpr size_t kFeedMaxQueuedBytes=48u*1024u*1024u;
  bool threaded=false;
@@ -68,7 +68,7 @@ class GSParallelBackend final : public GSRasterBackend {
   feedCurrent.insert(feedCurrent.end(),head,head+sizeof(header));
   if(bytes)feedCurrent.insert(feedCurrent.end(),data,data+bytes);
   feedCurrentLast=++feedSubmitted;
-  if(feedCurrent.size()>=kFeedSegmentBytes||kind==kFeedFlush)feedSealLocked();
+  if(feedCurrent.size()>=kFeedSegmentBytes||kind==kFeedFlush||kind==kFeedPresent)feedSealLocked();
  }
  // Waits until everything appended before this call has reached paraLLEl-GS.
  void feedDrain()const{
@@ -90,6 +90,12 @@ class GSParallelBackend final : public GSRasterBackend {
    case kFeedImage:api->image(gpu,data,header[2]);break;
    case kFeedClear:{uint32_t v[10];std::memcpy(v,data,sizeof(v));api->clear(gpu,v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8]);break;}
    case kFeedFlush:api->flush(gpu);break;
+   case kFeedPresent:{
+    GSParallelScanout req;std::memcpy(&req,data,sizeof(req));
+    req.lockContext=&mutex;
+    req.unlock=[](void* m){static_cast<std::recursive_mutex*>(m)->unlock();};
+    req.relock=[](void* m){static_cast<std::recursive_mutex*>(m)->lock();};
+    api->scanout(gpu,&req);break;}
    default:break;
    }
   }
@@ -224,7 +230,24 @@ public:
  void Sync(GSSyncReason reason)override{
   if(reason==GSSyncReason::Finish||reason==GSSyncReason::Reset)feedDrain();
   std::lock_guard<std::recursive_mutex> lock(mutex);if(gpu&&(reason==GSSyncReason::Finish||reason==GSSyncReason::Reset))api->wait(gpu);}
+ static GSParallelScanout scanoutOf(const GSPresentationRequest& request){
+  GSParallelScanout req{};
+  req.pmode=request.pmode;req.smode1=request.smode1;req.smode2=request.smode2;
+  req.dispfb1=request.dispfb1;req.display1=request.display1;
+  req.dispfb2=request.dispfb2;req.display2=request.display2;
+  req.bgcolor=request.bgcolor;req.vsyncTick=request.vsyncTick;
+  return req;
+ }
  PresentationFrame Present(const GSPresentationRequest& request)override{
+  // A renderer that shows its own pictures is asked for this one in the stream, after the draws that made it, and nobody
+  // waits. The caller used to wait for the whole stream and then for the feed thread's lock, which that thread took again
+  // at once: in a busy room every other frame or so was drawn and never shown. PS2X_GS_PRESENT_WAIT=1 brings that back.
+  static const bool waits=std::getenv("PS2X_GS_PRESENT_WAIT")!=nullptr;
+  if(nativePresentation&&threaded&&!waits){
+   const GSParallelScanout req=scanoutOf(request);
+   feedAppend(kFeedPresent,0,reinterpret_cast<const uint8_t*>(&req),sizeof(req));
+   return {};
+  }
   feedDrain(); // the flip that selected this frame is ordered after its draws
   std::lock_guard<std::recursive_mutex> lock(mutex);
   thread_local std::vector<uint8_t> scan;
@@ -234,11 +257,7 @@ public:
   const uint32_t kStride=640u*4u*kScale;
   const uint32_t kMaxH=512u*kScale;
   if(!nativePresentation)scan.assign(kStride*kMaxH,0u);
-  GSParallelScanout req{};
-  req.pmode=request.pmode;req.smode1=request.smode1;req.smode2=request.smode2;
-  req.dispfb1=request.dispfb1;req.display1=request.display1;
-  req.dispfb2=request.dispfb2;req.display2=request.display2;
-  req.bgcolor=request.bgcolor;req.vsyncTick=request.vsyncTick;
+  GSParallelScanout req=scanoutOf(request);
   req.rgba=nativePresentation?nullptr:scan.data();req.stride=nativePresentation?0:kStride;req.maxHeight=nativePresentation?0:kMaxH;
   // The feed thread may go on while this thread waits for the GPU to hand over the frame's pixels.
   req.lockContext=&mutex;
